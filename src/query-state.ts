@@ -45,6 +45,8 @@ export class QueryContext {
 		requestKey: string;
 		finalAssistant?: string;
 		idle: boolean;
+		/** Set while Claude Code stops after a capped tool call. Resolves when it is idle or gone. */
+		interrupted?: { promise: Promise<void>; resolve: () => void };
 	};
 	/** Newest OMP history rewrite represented in this SDK query. */
 	historyRewriteAt = 0;

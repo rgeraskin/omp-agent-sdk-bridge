@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- With `--no-session`, a reply cut off by the output limit inside a tool call no longer ends the conversation. Claude Code is interrupted instead of closed, so OMP's request for smaller calls and your later prompts continue in the same unsaved conversation. Before, both failed with "this continuation needs a transcript".
+
 ## [0.11.10] - 2026-12-25
 
 ### Added

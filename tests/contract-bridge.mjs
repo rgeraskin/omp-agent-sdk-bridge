@@ -32,7 +32,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 		const input = typeof prompt === "string" ? undefined : prompt[Symbol.asyncIterator]();
 		const batch = typeof messages === "function" ? messages(closed.promise, input) : messages;
 		const profile = accountInfo;
-		const call = { options, closed: false, delivered: [], input: prompt, settings: [] };
+		const call = { options, closed: false, delivered: [], input: prompt, settings: [], interrupted: Promise.withResolvers(), interrupts: 0 };
 		const pull = async () => {
 			if (input) call.input = (await input.next()).value?.message.content;
 		};
@@ -49,7 +49,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 			},
 			accountInfo: async () => profile,
 			applyFlagSettings: async settings => { call.settings.push(settings); },
-			interrupt: async () => {},
+			interrupt: async () => { call.interrupts++; call.interrupted.resolve(); },
 			close() { call.closed = true; closed.resolve(); },
 		};
 	},
@@ -3080,6 +3080,224 @@ async function withSessionTool({ settings, sessionManager = SessionManager.inMem
 	assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
 }
 console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round");
+
+{
+	// A reply hits the output limit inside a tool call. OMP answers that call itself and asks for a smaller one.
+	const { readdirSync } = await import("node:fs");
+	const { z } = await import("zod");
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const event = (event) => ({ type: "stream_event", event });
+	const name = "mcp__custom-tools__fixture_capped";
+	const text = (index, text) => [
+		event({ type: "content_block_start", index, content_block: { type: "text", text: "" } }),
+		event({ type: "content_block_delta", index, delta: { type: "text_delta", text } }),
+		event({ type: "content_block_stop", index }),
+	];
+	const call = (index, id, json, stop = true) => [
+		event({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } }),
+		event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: json } }),
+		...(stop ? [event({ type: "content_block_stop", index })] : []),
+	];
+	const reply = (id, blocks, stop) => [
+		event({ type: "message_start", message: { id, usage: { input_tokens: 5 } } }), ...blocks,
+		event({ type: "message_delta", delta: { stop_reason: stop }, usage: { output_tokens: 32 } }),
+		event({ type: "message_stop" }),
+	];
+	// What Claude Code sends after interrupt(): its own notice, then the result of the stopped turn.
+	const stopped = [
+		{ type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } },
+		{ type: "result", subtype: "error_during_execution", is_error: true, errors: ["[ede_diagnostic]"], stop_reason: "max_tokens", usage: { input_tokens: 5, output_tokens: 32 } },
+	];
+	const promptText = ({ value }) => [value.message.content].flat().map((block) => block.text ?? block).join("\n");
+	const callTool = (child, args) => withToolClient(child.options.mcpServers["custom-tools"],
+		(client) => client.callTool({ name: "fixture_capped", arguments: args }, undefined, { signal: AbortSignal.timeout(2000) }));
+	const cappedSession = async (test) => {
+		const hung = Promise.withResolvers();
+		const timer = setTimeout(() => hung.reject(new Error("a capped session hung")), 60_000);
+		try { await Promise.race([runCapped(test), hung.promise]); } finally { clearTimeout(timer); }
+	};
+	const runCapped = async (test) => {
+		const ran = [], before = queries.length, files = readdirSync(projects, { recursive: true }).sort();
+		await withSessionTool({
+			name: "fixture_capped", settings: { "retry.enabled": false, "tools.intentTracing": true }, parameters: z.object({ path: z.string() }),
+			execute: async (_id, { path }) => { ran.push(path); return { content: [{ type: "text", text: `wrote ${path}` }], details: {} }; },
+		}, (session) => test(session, ran, () => queries.slice(before)));
+		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), files, "an unsaved session leaves no transcript");
+	};
+	const last = (session) => session.messages.findLast(({ role }) => role === "assistant");
+
+	for (const [label, blocks] of [
+		["text, then a cut call", [...text(0, "One."), ...call(1, "toolu_cut", '{"i":"Write it","path":"bi')]],
+		["only a cut call", call(0, "toolu_cut", '{"path":"bi')],
+		["a cut call without its stop frame", call(0, "toolu_cut", '{"path":"bi', false)],
+		["a finished call", call(0, "toolu_cut", '{"path":"big"}')],
+		["a finished call, then a cut one", [...call(0, "toolu_whole", '{"path":"big"}'), ...call(1, "toolu_cut", '{"path":"bi')]],
+	]) await cappedSession(async (session, ran, started) => {
+		let guidance, small, withdrawn;
+		const finished = label.startsWith("a finished call");
+		messages = async function* (_, input) {
+			const child = queries.at(-1);
+			yield success("Ready.");
+			await input.next();
+			for (const frame of reply("capped", blocks, "max_tokens")) {
+				if (finished && frame.event.type === "message_delta") {
+					// Claude Code starts a finished call at once, before it learns why the reply stopped.
+					withdrawn = callTool(child, { path: "big" });
+					await Bun.sleep(20);
+				}
+				yield frame;
+			}
+			await child.interrupted.promise;
+			if (finished) withdrawn = await withdrawn;
+			// A reply Claude Code had already begun must not reach OMP.
+			yield* reply("unwatched", text(0, "unwatched"), "end_turn");
+			await Bun.sleep(30); // OMP asks again before Claude Code has stopped
+			yield* stopped;
+			guidance = promptText(await input.next());
+			yield* reply("small", call(0, "toolu_small", '{"path":"small"}'), "tool_use");
+			small = await callTool(child, { path: "small" });
+			yield* reply("done", text(0, "Finished."), "end_turn");
+			yield success("Finished.");
+			assert.match(promptText(await input.next()), /And now/);
+			yield success("Still here.");
+		};
+		await session.prompt("Hello.");
+		await session.prompt("Write the file.");
+		assert.equal(last(session).stopReason, "stop", `${label}: ${last(session).errorMessage}`);
+		assert.equal(last(session).content.at(-1).text, "Finished.", label);
+		assert.deepEqual(ran, ["small"], `${label}: only the call that fits runs`);
+		assert.equal(small.content[0].text, "wrote small", label);
+		if (finished) assert.equal(withdrawn.isError, true, `${label}: the waiting handler is released`);
+		assert.equal(guidance.match(/hit its output token limit/g)?.length, 1, `${label}: OMP's advice arrives once`);
+		assert.ok(!JSON.stringify(session.messages).includes("unwatched"), label);
+		await session.prompt("And now?");
+		assert.equal(last(session).content[0]?.text, "Still here.", `${label}: ${last(session).errorMessage}`);
+		assert.equal(started().length, 1, `${label}: one Claude conversation throughout`);
+		assert.equal(started()[0].interrupts, 1, label);
+	});
+
+	// OMP gives up after a few capped replies in a row. The conversation must survive for the next prompt.
+	await cappedSession(async (session, ran, started) => {
+		let replies = 0, prompt;
+		messages = async function* (_, input) {
+			for (;;) {
+				yield* reply(`capped_${++replies}`, call(0, `toolu_cut_${replies}`, '{"path":"bi'), "max_tokens");
+				while (queries.at(-1).interrupts < replies) await Bun.sleep(1);
+				yield* stopped;
+				prompt = promptText(await input.next());
+				if (prompt.includes("Try something else")) break;
+			}
+			yield success("Changed course.");
+		};
+		await session.prompt("Write the file.");
+		assert.equal(last(session).stopReason, "length");
+		const capped = replies;
+		await session.prompt("Try something else.");
+		assert.equal(replies, capped, "nothing ran while OMP waited for the user");
+		assert.match(prompt, /hit its output token limit[\s\S]*Try something else/, "the unanswered result precedes the prompt");
+		assert.equal(last(session).content[0]?.text, "Changed course.", last(session).errorMessage);
+		assert.equal(started().length, 1);
+		assert.deepEqual(ran, []);
+	});
+
+	// The child can also exit, or hang, instead of confirming the interrupt.
+	await cappedSession(async (session) => {
+		messages = async function* () {
+			yield* reply("capped", call(0, "toolu_cut", '{"path":"bi'), "max_tokens");
+			await queries.at(-1).interrupted.promise;
+			await Bun.sleep(30);
+		};
+		await session.prompt("Write the file.");
+		assert.equal(last(session).stopReason, "error");
+		assert.match(last(session).errorMessage, /needs a transcript/);
+	});
+	await cappedSession(async (session, _ran, started) => {
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) {
+			yield* reply("capped", call(0, "toolu_cut", '{"path":"bi'), "max_tokens");
+			await queries.at(-1).interrupted.promise;
+			waiting.resolve();
+			await closed;
+		};
+		const turn = session.prompt("Write the file.");
+		await waiting.promise;
+		await Bun.sleep(20);
+		await session.abort();
+		await turn;
+		assert.equal(last(session).stopReason, "aborted", last(session).errorMessage);
+		assert.equal(started()[0].closed, true, "cancelling closes a child that never confirms the interrupt");
+	});
+	// Same, but OMP has given up and the user's next prompt, with its own signal, is the one cancelled.
+	await cappedSession(async (session, _ran, started) => {
+		let replies = 0;
+		messages = async function* (closed, input) {
+			for (;;) {
+				yield* reply(`capped_${++replies}`, call(0, `toolu_cut_${replies}`, '{"path":"bi'), "max_tokens");
+				if (replies === 4) await closed;
+				yield* stopped;
+				await input.next();
+			}
+		};
+		await session.prompt("Write the file.");
+		assert.equal(last(session).stopReason, "length");
+		assert.equal(replies, 4, "OMP's own limit on capped replies");
+		// Nothing shows when the prompt reaches the wait, so a slow machine may need a later cancel.
+		for (let delay = 50; !started()[0].closed && delay <= 800; delay *= 2) {
+			const turn = session.prompt("Try something else.");
+			await Bun.sleep(delay);
+			await session.abort();
+			await turn;
+			assert.equal(last(session).stopReason, "aborted", last(session).errorMessage);
+		}
+		assert.equal(started()[0].closed, true, "cancelling the next prompt closes the child too");
+	});
+
+	// Claude Code's own retry can be billed to Extra Usage before the interrupt stops it.
+	for (const [label, caps] of [["OMP waits for the child", 1], ["OMP has given up", 4]]) await cappedSession(async (session, _ran, started) => {
+		const notices = [];
+		const ui = session.extensionRunner.getUIContext();
+		const notify = ui.notify;
+		ui.notify = (message) => { notices.push(message); };
+		try {
+			let replies = 0;
+			messages = async function* (_, input) {
+				for (;;) {
+					yield* reply(`capped_${++replies}`, call(0, `toolu_cut_${replies}`, '{"path":"bi'), "max_tokens");
+					while (queries.at(-1).interrupts < replies) await Bun.sleep(1);
+					if (replies === caps) break;
+					yield* stopped;
+					await input.next();
+				}
+				await Bun.sleep(250); // OMP's next request must already be waiting
+				yield overage;
+			};
+			await session.prompt("Write the file.");
+			if (caps === 1) assert.match(last(session).errorMessage, /Extra Usage/, label);
+			else assert.equal(last(session).stopReason, "length", label);
+			for (let i = 0; i < 100 && !started()[0].closed; i++) await Bun.sleep(20);
+			assert.equal(started()[0].closed, true, label);
+			await Bun.sleep(0);
+			// The general notice appears once per limit window and does not say the conversation stopped.
+			assert.equal(notices.filter((message) => /^Stopped: .*Extra Usage/.test(message)).length, 1, `${label}: ${notices}`);
+		} finally { ui.notify = notify; }
+	});
+
+	// Claude Code can report its own spent retries for the reply OMP already recovered from.
+	await cappedSession(async (session) => {
+		messages = async function* (_, input) {
+			yield* reply("capped", call(0, "toolu_cut", '{"path":"bi'), "max_tokens");
+			await queries.at(-1).interrupted.promise;
+			yield { type: "assistant", error: "max_output_tokens", message: { content: [{ type: "text", text: "API Error: output limit" }] } };
+			yield* stopped;
+			await input.next();
+			yield { type: "result", subtype: "success", is_error: true, result: "API Error: 529 overloaded", usage: {} };
+		};
+		await session.prompt("Write the file.");
+		assert.equal(last(session).stopReason, "error");
+		assert.match(last(session).errorMessage, /529 overloaded/, "a later failure keeps its own message");
+	});
+}
+console.log("ok   an unsaved session survives a tool call cut off by the output limit");
 
 if (btwReads) {
 	const { btwPromptMessage, runBtwTurn } = await import("@oh-my-pi/pi-coding-agent/session/btw-turn");

@@ -1622,18 +1622,23 @@ function noteServedModel(output: AssistantMessage, id: string | undefined): void
 	else delete output.upstreamModel; // back on the requested model
 }
 
-/** A client retry replaces a refused attempt. A server handoff continues from its text. */
-function discardAttempt(c: QueryContext, keepText: boolean): void {
-	const output = c.turnOutput!;
-	output.content = output.content.filter((block, i) => i < c.responseStart ||
-		(keepText && (block.type === "text" || block.type === "fallback")));
+/** Withdraw the current calls from Claude Code. OMP will not send their results to these handlers. */
+function withdrawToolCalls(c: QueryContext): void {
 	for (const id of c.turnToolCallIds) {
 		c.pendingToolCalls.get(id)?.resolve(WITHDRAWN_TOOL_CALL);
 		c.pendingToolCalls.delete(id);
 	}
 	c.turnToolCallIds = [];
-	c.turnSawToolCall = false;
 	c.nextHandlerIdx = 0;
+}
+
+/** A client retry replaces a refused attempt. A server handoff continues from its text. */
+function discardAttempt(c: QueryContext, keepText: boolean): void {
+	const output = c.turnOutput!;
+	output.content = output.content.filter((block, i) => i < c.responseStart ||
+		(keepText && (block.type === "text" || block.type === "fallback")));
+	withdrawToolCalls(c);
+	c.turnSawToolCall = false;
 }
 
 function replaceRefusal(c: QueryContext): void {
@@ -1658,11 +1663,31 @@ function retractBlocks(c: QueryContext, uuids: readonly string[]): void {
 	c.turnOutput!.content = c.turnBlocks.filter(kept);
 }
 
+/**
+ * A reply hit the output limit inside a tool call. OMP answers the call itself and asks for a
+ * smaller one. An unsaved conversation exists only in this child, so interrupt Claude Code's own
+ * retry instead of closing it: the result of the stopped turn makes the child idle again, and
+ * OMP's answer becomes its next prompt.
+ */
+function pauseCappedBatch(c: QueryContext, memory: NonNullable<QueryContext["memory"]>): void {
+	memory.finalAssistant = messageFingerprint(c.turnOutput!);
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => { resolve = done; });
+	memory.interrupted = { promise, resolve };
+	withdrawToolCalls(c);
+	finalizeCurrentStream(c, "length");
+	void c.activeQuery?.interrupt().catch((error) => debug(`provider: interrupt failed: ${errorMessage(error)}`));
+}
+
 function finishToolBatch(c: QueryContext): void {
 	const output = c.turnOutput!;
 	if (c.failedResponse === "refusal") {
 		// Claude Code may still retry on another model within this query.
 		discardAttempt(c, true);
+		return;
+	}
+	if (c.memory && output.stopReason === "length" && !c.toolsDisabled && !c.resultError) {
+		pauseCappedBatch(c, c.memory);
 		return;
 	}
 	if (c.toolsDisabled || output.stopReason === "length" || c.resultError || c.turnBlocks.some((block) =>
@@ -2103,6 +2128,16 @@ async function consumeQuery(
 					updateUsage(queryCtx.turnOutput, message.usage as unknown as Record<string, unknown>, model);
 				}
 			}
+			if (memory?.interrupted) {
+				completed = true;
+				exhausted = false;
+				queryCtx.rateLimitStop = undefined;
+				queryCtx.setSignal?.(undefined);
+				memory.idle = true;
+				memory.interrupted.resolve();
+				memory.interrupted = undefined;
+				continue;
+			}
 			if (exhausted && message.subtype === "success" && message.is_error && queryCtx.turnOutput) {
 				queryCtx.turnOutput.stopReason = "length";
 				queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter(block => block.type !== "toolCall");
@@ -2230,6 +2265,13 @@ function toolRoundSteer(messages: Context["messages"], fromIndex: number) {
 		}
 	}
 	return blocks.length ? blocks : null;
+}
+
+/** OMP's answer to capped calls, then anything the user added, as Claude Code's next prompt. */
+function cappedBatchPrompt(messages: Context["messages"], { results, stopIdx }: ReturnType<typeof toolResultTail>): ContentBlockParam[] {
+	// Every call in the batch gets the same advice.
+	const advice = new Set(results.flatMap(({ content }) => content.flatMap((block) => block.type === "text" && block.text ? [block.text] : [])));
+	return [...[...advice].map((text) => ({ type: "text" as const, text })), ...(toolRoundSteer(messages, stopIdx + 1) ?? [])];
 }
 
 /** Apply session-only effort before the next prompt or tool result reaches Claude. */
@@ -2556,16 +2598,26 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		const start = trailingPromptStart(context.messages);
 		for (const active of activeQueryContexts) {
 			const memory = active.memory;
-			if (active.sessionKey !== sessionKey || !memory?.idle || active.aborted) continue;
+			if (active.sessionKey !== sessionKey || !memory) continue;
+			if (memory.interrupted) {
+				active.setSignal?.(options?.signal);
+				await memory.interrupted.promise;
+				options?.signal?.throwIfAborted();
+				if (active.extraUsageBlocked) throw new Error(EXTRA_USAGE_STOP_MESSAGE);
+			}
+			if (!memory.idle || active.aborted) continue;
 			if (start > 0 && active.modelPlan?.maxTokens !== maxTokens) {
 				throw new Error("claude-bridge: cannot change maxTokens in an unsaved conversation. Retry with the original limit.");
 			}
-			if (memory.requestKey === memoryKey && lastMsgRole === "user" &&
+			// Results here answer a call the output limit cut off. No handler is waiting for them.
+			const capped = delivery?.ids && delivery.stopIdx === active.history.length ? delivery : undefined;
+			if (memory.requestKey === memoryKey && (capped || lastMsgRole === "user") &&
 				historyRewriteAt <= active.historyRewriteAt && history.length > active.history.length + 1 &&
-				start === active.history.length + 1 &&
+				(capped || start === active.history.length + 1) &&
 				historyMatches(active.history, history, active.history.length) &&
 				memory.finalAssistant === history[active.history.length]) {
-				const content = extractUserPromptBlocks(context.messages) ?? extractUserPrompt(context.messages);
+				const content = capped ? cappedBatchPrompt(context.messages, capped)
+					: extractUserPromptBlocks(context.messages) ?? extractUserPrompt(context.messages);
 				if (!content) throw new Error("claude-bridge: continuation has no user prompt.");
 				const beforePrompt = effortDispatch(active, thinking, planFingerprint.thinking, dispatch);
 				if (beforePrompt) {
@@ -2813,6 +2865,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		queryCtx.pendingToolCalls.clear();
 		queryCtx.pendingResults.clear();
 		queryCtx.activeQuery = null;
+		queryCtx.memory?.interrupted?.resolve();
 		promptStream.end();
 		queryCtx.retire = undefined;
 		queryCtx.setSignal = undefined;
@@ -3097,7 +3150,11 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 	}
 	const toolIds = stream ? queryCtx.deliveredToolIds : queryCtx.turnToolCallIds;
 	if (toolIds?.length && !captureDenied) bridgeSession().pendingToolRecoveries.set(sessionKey, { toolIds, error: stream ? undefined : msg });
-	if (!stream) return;
+	if (!stream) {
+		// No tool result will come back to carry this error, e.g. after a capped call.
+		if (queryCtx.extraUsageBlocked && !toolIds?.length) bridgeSession().ctx?.ui?.notify(msg.split("\n")[0], "error");
+		return;
+	}
 	if (!queryCtx.turnStarted) ensureTurnStarted(queryCtx);
 	stream.push({ type: "error", reason: "error", error: queryCtx.turnOutput! });
 	markStreamComplete(stream);

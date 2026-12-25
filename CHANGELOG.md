@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Forward OMP's internal URLs, the tools it runs as `bash` commands (`recall`, `retain`, `lsp`, …) and the `<memories>` block its memory backend recalled. Claude was told to use memory but not how, and did not see the facts recalled at the start of a session. Turn them off with `provider.forward.capabilities` and `provider.forward.memories`. The debug log now says when OMP's prompt has a part the bridge does not know, by position and size only.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added

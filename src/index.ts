@@ -33,7 +33,7 @@ import { extractAllToolResults as _extractAllToolResults, type McpResult } from 
 import { QueryContext, type RequestTraceHooks } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
-import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
+import { composeAppend, customPromptParts, extractOmpPromptParts, isAgentPrompt, unknownPromptParts } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
 import { authRouteNotice, ccChildEnv, checkBillingRoute, getEnvValue, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
 import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
@@ -2449,12 +2449,12 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const cliModel = runtime.cliModelId;
 	const thinking = planThinking(model, options ?? {});
 	const cwd = options?.cwd ?? process.cwd();
-	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
-	const forward = forwardSettings(providerSettings.forward);
+	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : customPromptParts(requestPrompt);
+	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
+	const forward = { ...forwardSettings(providerSettings.forward), tools: mcpTools.map((tool) => tool.name) };
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
 		!providerSettings.claudeOutputStyle && providerSettings.personaAs !== "append");
 	const projectedAppend = composeAppend(promptParts, usesOutputStyle ? { ...forward, personality: false } : forward);
-	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
 	const planFingerprint = callFingerprint(
 		[projectedAppend, usesOutputStyle ? promptParts.personality : undefined],
 		mcpTools,
@@ -2550,7 +2550,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
-			model.id, cwd, choice === "none", thinking.disabled, thinking.display, promptParts, context.tools, providerSettings,
+			model.id, cwd, choice === "none", thinking.disabled, thinking.display, planFingerprint.system, context.tools, providerSettings,
 		])).digest("hex") : undefined;
 	if (memoryKey) {
 		const start = trailingPromptStart(context.messages);
@@ -2758,6 +2758,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		`resume=${resumeSessionId?.slice(0, 8) ?? "none"}${fork ? " (fork)" : ""} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
 		`append=${systemPromptAppend?.length ?? 0}ch persona=${personaStyle ? "output-style" : promptParts.personality ? "appended" : "none"} strictMcp=${strictMcpConfigEnabled} session=${sessionKey}${sideRequest ? " (side)" : ""}`,
 		`promptLen=${promptText.length} promptBlocks=${promptBlocks?.length ?? 0}`);
+	const unknownParts = DEBUG && hasProjectPrompt ? unknownPromptParts(requestPrompt) : [];
+	if (unknownParts.length) debug(`provider: OMP prompt parts not forwarded: ${unknownParts.join("; ")}`);
 
 	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
@@ -3158,6 +3160,8 @@ async function promptAndWait(
 	// Do not resolve its instruction URLs via the process-global catalog.
 	const append = composeAppend(extractOmpPromptParts(options.systemPrompt), {
 		personality: false, ...options.forward, skills: false,
+		// Its Claude works with Claude Code's own tools, not OMP's, and gets no recalled memories it was not given.
+		capabilities: false, memories: false,
 	});
 	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
@@ -3321,7 +3325,7 @@ async function promptAndWait(
 
 
 function forwardSettings(forward: ForwardSettings | undefined): ForwardSettings {
-	return { personality: true, skills: true, projectContext: true, appendText: true, ...forward };
+	return { personality: true, skills: true, capabilities: true, projectContext: true, appendText: true, memories: true, ...forward };
 }
 
 // --- Extension registration ---

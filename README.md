@@ -97,14 +97,16 @@ Changing just the effort level takes effect on the running Claude query before t
 
 ## What reaches Claude
 
-Claude Code's own `claude_code` system prompt stays the agent framework. Appended to it, verbatim, are the parts of OMP's prompt that are *yours*:
+Claude Code's own `claude_code` system prompt stays the agent framework. Appended to it, verbatim, are the parts of OMP's prompt that are *yours*, and the ones that say what OMP offers:
 
 | From OMP | Forwarded | Setting |
 | --- | --- | --- |
 | Personality (`PERSONALITY.md` or preset) | yes, as Claude Code's **output style** (see below) | `provider.forward.personality`, `provider.personaAs` |
 | Skills, always-apply rules, domain rules | yes; `skill://` / `rule://` read through OMP's tool | `provider.forward.skills` |
+| Internal URLs (`agent://`, `history://`, …) and tools OMP runs as `bash` commands (`recall`, `lsp`, …) | yes | `provider.forward.capabilities` |
 | `<project-context>`: workstation, AGENTS.md / context files, workspace tree | yes | `provider.forward.projectContext` |
 | `APPEND_SYSTEM.md` / `--append-system-prompt` | yes | `provider.forward.appendText` |
+| `<memories>`: what OMP's memory backend recalled for the session. Its mental models and instructions are append text; model instructions right after a recall can count as part of it | yes | `provider.forward.memories` |
 | OMP's harness instructions (role, tool policy, workflow) | no: Claude Code's preset covers this, and two frameworks in one prompt compete | — |
 
 **Your OMP persona is the voice, not Claude Code's CLI tone.** Claude Code's prompt contains a tone section written for a terminal ("be concise", CLI formatting). Output styles are Claude Code's own feature for replacing exactly that section. The bridge writes OMP's personality block into a small plugin it owns (`~/.omp/agent/claude-bridge/persona-plugin/`) and selects it as the output style, with `keep-coding-instructions: true` so Claude keeps its coding guidance. `PERSONALITY.md` stays the single source: edit it and the next session picks it up. Nothing is written into your `~/.claude`.
@@ -187,7 +189,7 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 | `contextWindow` | `"auto"` | Default window: `"auto"` (measured per model), `"1m"`, `"200k"`. |
 | `forceTwoHundredK` | — | Model ids whose default window is pinned to 200K. |
 | `excludeModels` | `["mythos"]` | Id substrings hidden from the picker. |
-| `forward` | all `true` | `personality`, `skills`, `projectContext`, `appendText`. |
+| `forward` | all `true` | `personality`, `skills`, `capabilities`, `projectContext`, `appendText`, `memories`. |
 | `claudeHooks` | `false` | Run `~/.claude/settings.json` hooks on bridge turns. |
 | `personaAs` | `"outputStyle"` | `"outputStyle"`: OMP's persona replaces Claude Code's terminal-tone section. `"append"`: added after Claude Code's prompt instead. |
 | `claudeOutputStyle` | `false` | Use your own Claude Code output style instead of OMP's persona. |
@@ -197,7 +199,7 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 | `cacheWarming` | `"subscription"` | Use the break-even rule on a verified Claude plan, or `"omp"` to keep OMP's rule on all routes. |
 | `pathToClaudeCodeExecutable` | — | Use this `claude` binary instead of the SDK's bundled one (Claude Code 2.1.327 or newer; 2.1.354+ for Opus/Sonnet 5.6). |
 
-**`askClaude`**: `enabled` (true), `name`, `label`, `description`, `defaultMode` (`"read"`), `defaultModel` (`"opus"`), `defaultIsolated` (false), `allowFullMode` (true), `forward` (personality off by default; skills are never forwarded).
+**`askClaude`**: `enabled` (true), `name`, `label`, `description`, `defaultMode` (`"read"`), `defaultModel` (`"opus"`), `defaultIsolated` (false), `allowFullMode` (true), `forward` (personality off by default; skills, capabilities and memories are never forwarded).
 
 Use JSON booleans, not quoted strings. Malformed boolean settings fail closed: invalid opt-ins (such as `allowExtraUsage`, `claudeHooks`, `askClaude.enabled`, or `askClaude.allowFullMode`) are treated as `false`, while invalid guards (`strictMcpConfig`, `askClaude.defaultIsolated`) stay `true`.
 

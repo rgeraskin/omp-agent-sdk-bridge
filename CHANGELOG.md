@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- When OMP reopens a finished subagent it had parked, resume its Claude session instead of rebuilding it from OMP's history, so it can read what is still in the prompt cache. This works while OMP keeps running, reopens the subagent on the same thread, and the subagent's history is unchanged.
+- On OMP 19.5+, keep the idle cache refreshes of a parked subagent that has already come back once, for at most 30 minutes after its last turn. A subagent parked for the first time is not refreshed while parked: most are never messaged again.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added

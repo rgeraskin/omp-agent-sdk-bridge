@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { messageFingerprint } from "../src/history-fingerprint.ts";
+import { historyMatches, messageFingerprint, replyMatches } from "../src/history-fingerprint.ts";
 
 const baseAssistant = {
 	role: "assistant",
@@ -134,4 +134,34 @@ test("messageFingerprint detects replayable signed thinking and tool-result pair
 		{ content: [text, { ...image, data: "bmV3" }] },
 		{ content: [image, text] },
 	]) assert.notEqual(baseResult, messageFingerprint({ ...result, ...change }));
+});
+
+test("replyMatches accepts a reply without its redacted thinking, but no change to the blocks that remain", () => {
+	const [thinking, text, redacted, call] = baseAssistant.content;
+	for (const content of [baseAssistant.content, [redacted, text, call], [redacted]]) {
+		const reply = { ...baseAssistant, content };
+		const rest = content.filter((block) => block !== redacted);
+		const sent = messageFingerprint(reply);
+		const matches = (change) => replyMatches(sent, messageFingerprint({ ...reply, ...change }));
+		assert.ok(matches({}));
+		assert.ok(matches({ content: rest }));
+		for (const change of [
+			{ content: [...rest, { type: "text", text: "Added." }] },
+			{ content: [...rest, { ...thinking, thinkingSignature: "sig_2" }] },
+			{ content: content.map((block) => block === redacted ? { ...redacted, data: "opaque_2" } : block) },
+			{ content: [redacted, ...content] },
+			{ model: "claude-sonnet-5-5" },
+			{ provider: "other" },
+			{ content: rest, shakeRewriteAt: 5 },
+		]) assert.ok(!matches(change), JSON.stringify(change));
+		// Only the reply just sent may lose the block. In recorded history that is an edit.
+		assert.ok(!historyMatches([sent], [messageFingerprint({ ...reply, content: rest })], 1));
+		assert.ok(!replyMatches(messageFingerprint({ ...reply, content: rest }), sent), "a block OMP never had is an edit");
+	}
+	const sent = messageFingerprint(baseAssistant);
+	assert.ok(!replyMatches(sent, messageFingerprint({ ...baseAssistant, content: [text, call] })), "signed thinking still counts");
+	assert.ok(!replyMatches(sent, messageFingerprint({ ...baseAssistant, content: [thinking, call, text] })), "so does order");
+	assert.ok(!replyMatches(sent, messageFingerprint({ ...baseAssistant, content: [thinking, text, { ...call, arguments: {} }] })), "and tool input");
+	assert.ok(!replyMatches(sent, undefined));
+	assert.ok(!replyMatches(undefined, sent));
 });

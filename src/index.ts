@@ -28,7 +28,7 @@ import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { isSideConversation, sideSnapshot, withoutSignedThinking } from "./side-conversation.js";
 import { ompFeatures } from "./omp-version.js";
-import { messageFingerprint, historyMatches } from "./history-fingerprint.js";
+import { messageFingerprint, historyMatches, replyMatches } from "./history-fingerprint.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext, type RequestTraceHooks } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
@@ -1176,7 +1176,7 @@ function syncSharedSession(
 	if (slot.s && !replaceActiveQuery) {
 		const state = slot.s;
 		const matchesFinal = (fp: string) =>
-			state.finalAssistant === fp || (state.finalAssistantAlt?.includes(fp) ?? false);
+			replyMatches(state.finalAssistant, fp) || (state.finalAssistantAlt?.includes(fp) ?? false);
 		if (priorMessages.length < state.cursor ||
 			!historyMatches(state.history, history, state.cursor) ||
 			(state.finalAssistant !== undefined &&
@@ -1232,7 +1232,7 @@ function syncSharedSession(
 	// that keeps talking rebuilds on its next turn.
 	if (!replaceActiveQuery && !slot.s && forkSource?.completed && !forkSource.needsRebuild &&
 		forkSource.cwd === cwd && forkSource.finalAssistant !== undefined && forkSource.finalUuid !== undefined &&
-		priorMessages.length === forkSource.cursor + 1 && history[forkSource.cursor] === forkSource.finalAssistant &&
+		priorMessages.length === forkSource.cursor + 1 && replyMatches(forkSource.finalAssistant, history[forkSource.cursor]) &&
 		historyMatches(forkSource.history, history, forkSource.cursor) &&
 		sessionFileHasEntry(forkSource.sessionId, cwd, forkSource.finalUuid)) {
 		debug(`syncResult: path=fork from=${forkSource.sessionId.slice(0, 8)} priors=${priorMessages.length}`);
@@ -2471,7 +2471,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const historyRewriteAt = newestHistoryRewrite(context.messages);
 	const replacement = resultCtx && (historyRewriteAt > resultCtx.historyRewriteAt ||
 		!historyMatches(resultCtx.history, history, resultCtx.history.length) ||
-		resultCtx.toolAssistant !== history[resultCtx.history.length] ||
+		!replyMatches(resultCtx.toolAssistant, history[resultCtx.history.length]) ||
 		runningPlan?.cliModel !== cliModel ||
 		runningPlan.maxTokens !== maxTokens ||
 		runningPlan.thinking.disabled !== thinking.disabled ||
@@ -2564,7 +2564,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				historyRewriteAt <= active.historyRewriteAt && history.length > active.history.length + 1 &&
 				start === active.history.length + 1 &&
 				historyMatches(active.history, history, active.history.length) &&
-				memory.finalAssistant === history[active.history.length]) {
+				replyMatches(memory.finalAssistant, history[active.history.length])) {
 				const content = extractUserPromptBlocks(context.messages) ?? extractUserPrompt(context.messages);
 				if (!content) throw new Error("claude-bridge: continuation has no user prompt.");
 				const beforePrompt = effortDispatch(active, thinking, planFingerprint.thinking, dispatch);

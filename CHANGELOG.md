@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Keep the running Claude Code session when a reply contains redacted thinking. Its tool results were reported to Claude as interrupted and sent again in a new session, and in an unsaved OMP session the turn failed.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added

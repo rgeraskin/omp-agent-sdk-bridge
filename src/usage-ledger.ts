@@ -345,3 +345,11 @@ export function formatReport(summary: LedgerSummary, hours: number, ledgerPath: 
 	lines.push(`  ledger: ${ledgerPath}`);
 	return lines;
 }
+
+/**
+ * Whether a cache refresh shows that the previous request's entry is still reusable: it read
+ * that prompt. What it wrote is new, such as the reply and the refresh's own short prompt.
+ */
+export function refreshKeptEntry(prev: PrevCall, { cacheRead }: { cacheRead: number }): boolean {
+	return prev.prompt - cacheRead < MIN_LOST_TOKENS;
+}

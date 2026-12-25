@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- On OMP 19.5+, keep the prompt cache alive while a saved conversation waits for a tool call longer than the 5-minute cache lifetime, such as a subagent blocked in `wait`. Before, the next request wrote the whole history again. The refreshes follow OMP's Cache Warming setting (`idle` or `streaming`) and stop when the tool returns, on an abort, after 30 minutes, or once they have cost as much as the miss would.
+- Time the bridge's own cache refreshes from the last request instead of the end of its reply. After a reply longer than about 30 seconds, an idle refresh came too late and wrote the whole prompt again.
+- Report a cache miss that follows a refresh which read the whole prompt but also wrote something new. Before, such a refresh did not count, and a later miss could go unreported.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added

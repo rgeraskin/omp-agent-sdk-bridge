@@ -2,6 +2,7 @@
 // The SDK query boundary is replaced so these never contact Anthropic or spend usage.
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
@@ -2582,10 +2583,12 @@ if (!ompWarmsBridge) {
 	const unschedule = globalThis.clearTimeout;
 	const slots = [];
 	globalThis.setTimeout = (task, delay, ...args) => {
-		if (delay !== expectedDelay) return schedule(task, delay, ...args);
+		// The delay counts from the request, so it runs short of the full 270s by the length of the reply.
+		if (!(delay > expectedDelay - 100_000 && delay <= expectedDelay)) return schedule(task, delay, ...args);
 		const timer = schedule(() => {}, 0x7fffffff);
 		timer.unref();
-		const slot = { fire: () => { unschedule(timer); task(...args); }, timer, cancelled: false };
+		// A real timer runs in the async context that set it.
+		const slot = { delay, fire: AsyncLocalStorage.bind(() => { unschedule(timer); task(...args); }), timer, cancelled: false };
 		slots.push(slot);
 		return timer;
 	};
@@ -2688,6 +2691,238 @@ if (!ompWarmsBridge) {
 		messages = [warmUsage, warmThinking];
 		lateSlot.fire();
 		await settle(() => queries.length === lateBefore + 1);
+
+		// A conversation blocked in a tool call is refreshed too: its next request is certain to come.
+		const toolHost = async (name, cacheWarming, identity) => {
+			const manager = SessionManager.create(agentDir, join(agentDir, `journal-tool-wait-${name}`));
+			const host = await hostBinding(await bind(), manager, identity, Settings.isolated({ "secrets.enabled": false, "providers.cacheWarming": cacheWarming }));
+			Object.assign(host, { manager, busy: false, model: priced });
+			host.runner.initialize({}, { isIdle: () => !host.busy, getModel: () => host.model, getSystemPrompt: () => context.systemPrompt });
+			await host.runner.emit({ type: "session_start" }); // OMP starts the session on an initialized runner.
+			runners.push(host.runner);
+			return host;
+		};
+		// Parks a query on one tool call; the SDK turn ends once the result arrives.
+		const park = async (host, id, { signal, usage, selected = priced } = {}) => {
+			let onResult;
+			messages = async function* (closed) {
+				const { mcpServers } = queries.at(-1).options;
+				const [, delta, stop] = turnFrames(0);
+				// Read, not written: a large write would hold the tool result back (cache-settle.ts).
+				yield { ...warmUsage, event: { ...warmUsage.event, message: { id: `msg_${id}`,
+					usage: { ...warmUsage.event.message.usage, cache_read_input_tokens: 1_000_000, ...usage } } } };
+				yield { type: "stream_event", event: { type: "content_block_start", index: 0,
+					content_block: { type: "tool_use", id, name: "mcp__custom-tools__read", input: {} } } };
+				yield { type: "stream_event", event: { type: "content_block_stop", index: 0 } };
+				yield { ...delta, event: { ...delta.event, delta: { stop_reason: "tool_use" } } };
+				yield stop;
+				const result = await Promise.race([closed, withToolClient(mcpServers["custom-tools"], (client) =>
+					client.callTool({ name: "read", arguments: {} }, undefined, { timeout: 60_000 }))]);
+				onResult?.();
+				if (result) yield* turnFrames(1_000_000);
+			};
+			host.busy = true;
+			const provider = providerFor(host.binding);
+			const call = await provider.streamSimple(selected, context, { ...host.options, signal }).result();
+			assert.equal(call.stopReason, "toolUse", call.errorMessage);
+			await new Promise(setImmediate);
+			return { query: queries.at(-1), finish: async (delivered) => {
+				onResult = delivered;
+				const next = { ...context, messages: [...context.messages, call, toolResult(id, "finished")] };
+				const result = await provider.streamSimple(priced, next, host.options).result();
+				assert.equal(result.stopReason, "stop", result.errorMessage);
+				host.busy = false;
+				await new Promise(setImmediate);
+			} };
+		};
+		const quietAfter = async (slot, why) => {
+			const sent = queries.length;
+			slot.fire();
+			await new Promise((resolve) => schedule(resolve, 50));
+			assert.equal(queries.length, sent, why);
+		};
+
+		// OMP caps subagents at "streaming": tool waits only.
+		const sub = await toolHost("subagent", "streaming", { kind: "sub", id: "waiter", name: "waiter", depth: 1, parentId: "Main" });
+		let armed = slots.length;
+		const waiting = await park(sub, "toolu_wait");
+		assert.equal(slots.length, armed + 1, "a tool call arms a refresh");
+		messages = async function* () {
+			yield warmUsage;
+			// Another tool of the same batch finishes meanwhile, and OMP journals its result.
+			sub.manager.appendMessage(toolResult("toolu_other", "quick"));
+			yield warmThinking;
+		};
+		slots.at(-1).fire();
+		await settle(() => slots.length === armed + 2);
+		const refresh = queries.at(-1);
+		assert.notEqual(refresh, waiting.query);
+		assert.equal(refresh.options.resume, waiting.query.options.sessionId, "the refresh reads the running conversation");
+		assert.equal(refresh.options.forkSession, true);
+		assert.equal(refresh.options.persistSession, false);
+		assert.equal(refresh.closed, true);
+		assert.equal(waiting.query.closed, false, "the refresh leaves the running query alone");
+		const rearmed = slots.at(-1);
+		let cancelledByResult;
+		await waiting.finish(() => { cancelledByResult = rearmed.cancelled; });
+		assert.equal(cancelledByResult, true, "the tool result cancels the pending refresh");
+		await quietAfter(rearmed, "a queued callback cannot refresh after the tool result");
+		await quietAfter(slots.at(-1), "streaming mode does not refresh the settled conversation");
+
+		// A tool result that arrives during a refresh ends it, and the settled conversation still gets its own.
+		const racing = await toolHost("race", "idle");
+		const raced = await park(racing, "toolu_race");
+		const inFlight = Promise.withResolvers();
+		messages = async function* (closed) { inFlight.resolve(); await closed; };
+		slots.at(-1).fire();
+		await inFlight.promise;
+		const cut = queries.at(-1);
+		armed = slots.length;
+		let closedByResult;
+		await raced.finish(() => { closedByResult = cut.closed; });
+		assert.equal(closedByResult, true, "the tool result closes an active refresh");
+		assert.equal(slots.length, armed + 1, "the finished turn arms its idle refresh");
+
+		// Refreshes stop when they have cost as much as the miss: here one of 13M tokens.
+		const costly = await toolHost("spend", "idle");
+		await park(costly, "toolu_spend");
+		messages = [{ ...warmUsage, event: { ...warmUsage.event, message: { usage: {
+			...warmUsage.event.message.usage, cache_read_input_tokens: 13_000_000 } } } }, warmThinking];
+		armed = slots.length;
+		slots.at(-1).fire();
+		await settle(() => slots.length === armed + 1);
+		await quietAfter(slots.at(-1), "refreshes stop once they cost as much as the miss");
+
+		// Or when one finds the cache gone: it wrote the whole prompt, and the next would too.
+		// The first fork of a tool wait always writes its own short prompt, so a small write is not a miss.
+		for (const [name, rearms, message] of [
+			["small-write", true, { usage: { cache_read_input_tokens: 5_000, cache_creation_input_tokens: 300 } }],
+			["miss", false, { usage: { cache_read_input_tokens: 0, cache_creation_input_tokens: 1_000 } }],
+			["partial-miss", false, { usage: { cache_read_input_tokens: 5_000, cache_creation_input_tokens: 6_000 } }],
+			["other-model", false, { model: "claude-other-1" }],
+		]) {
+			const host = await toolHost(name, "idle");
+			await park(host, `toolu_${name}`);
+			messages = [{ ...warmUsage, event: { ...warmUsage.event, message: { ...message,
+				usage: { ...warmUsage.event.message.usage, ...message.usage } } } }, warmThinking];
+			armed = slots.length;
+			const sent = queries.length;
+			slots.at(-1).fire();
+			await settle(() => queries.length === sent + 1 && queries.at(-1).closed);
+			await new Promise((resolve) => schedule(resolve, 20));
+			assert.equal(slots.length, armed + (rearms ? 1 : 0), `refresh "${name}" ${rearms ? "arms the next" : "arms no other"}`);
+		}
+
+		// And 30 minutes into the wait, whatever they cost.
+		const long = await toolHost("horizon", "idle");
+		await park(long, "toolu_horizon");
+		messages = [warmUsage, warmThinking];
+		const now = Date.now;
+		try {
+			let refreshes = 0;
+			for (let elapsed = expectedDelay; ; elapsed += expectedDelay) {
+				Date.now = () => now() + elapsed;
+				armed = slots.length;
+				const sent = queries.length;
+				slots.at(-1).fire();
+				await settle(() => queries.length === sent + 1 && queries.at(-1).closed);
+				await new Promise((resolve) => schedule(resolve, 20));
+				refreshes++;
+				if (slots.length === armed) break;
+				assert.ok(refreshes < 10, "the time limit stops the refreshes");
+			}
+			assert.equal(refreshes, 6, "270s apart within 30 minutes");
+		} finally { Date.now = now; }
+
+		// The limit also holds for a timer that fires a little late.
+		const edge = await toolHost("edge", "idle");
+		await park(edge, "toolu_edge");
+		messages = [warmUsage, warmThinking];
+		try {
+			// Each refresh is due 270s after the one before, so the seventh is due just before the 30 minutes end.
+			for (const elapsed of [170_000, 440_000, 710_000, 980_000, 1_250_000, 1_520_000]) {
+				Date.now = () => now() + elapsed;
+				armed = slots.length;
+				slots.at(-1).fire();
+				await settle(() => slots.length === armed + 1);
+			}
+			Date.now = () => now() + 1_801_000;
+			await quietAfter(slots.at(-1), "no refresh is sent after 30 minutes");
+		} finally { Date.now = now; }
+
+		// A run can end without returning the tool's result, or go on with another model.
+		const ended = await toolHost("ended", "idle");
+		await park(ended, "toolu_ended");
+		ended.busy = false;
+		await quietAfter(slots.at(-1), "a tool wait ends with OMP's run");
+		const switched = await toolHost("switched", "idle");
+		await park(switched, "toolu_switched");
+		for (const other of [{ provider: "other" }, { id: "claude-other-1" }]) {
+			switched.model = { ...priced, ...other };
+			await quietAfter(slots.at(-1), `a conversation moved to another ${Object.keys(other)[0]} is not refreshed`);
+		}
+
+		// With promptCacheTtl "default" the lifetime is Claude Code's choice; its reply says which it was.
+		const { promptCache: _promptCache, ...undeclared } = priced;
+		const hourly = await toolHost("hour", "idle");
+		armed = slots.length;
+		await park(hourly, "toolu_hour", { selected: undeclared, usage: {
+			cache_creation_input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 100 } } });
+		assert.equal(slots.length, armed, "a one-hour cache outlasts the 30 minutes and needs no refresh");
+
+		// The cache lives from the request, not from the end of its reply: a minute-long reply uses up a minute of it.
+		const slow = await toolHost("slow-reply", "idle");
+		try {
+			messages = async function* () {
+				const [start, ...rest] = turnFrames(1_000_000);
+				yield start;
+				Date.now = () => now() + 60_000;
+				yield* rest;
+			};
+			const reply = await providerFor(slow.binding).streamSimple(priced, context, slow.options).result();
+			assert.equal(reply.stopReason, "stop", reply.errorMessage);
+			await new Promise(setImmediate);
+			const { delay } = slots.at(-1);
+			assert.ok(delay <= expectedDelay - 60_000 && delay > expectedDelay - 70_000, `refresh in ${delay}ms`);
+		} finally { Date.now = now; }
+
+		// A refresh that read the prompt restarts the ledger's clock, so a later miss is still reported.
+		const missed = await toolHost("ledger", "idle");
+		const lost = await park(missed, "toolu_ledger");
+		messages = [{ ...warmUsage, event: { ...warmUsage.event, message: { usage: {
+			...warmUsage.event.message.usage, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 300 } } } }, warmThinking];
+		try {
+			Date.now = () => now() + 265_000;
+			armed = slots.length;
+			slots.at(-1).fire();
+			await settle(() => slots.length === armed + 1);
+			Date.now = () => now() + 465_000;
+			await lost.finish();
+		} finally { Date.now = now; }
+		const lastTurn = readFileSync(join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl"), "utf8")
+			.trim().split("\n").map(JSON.parse).findLast((row) => row.kind === "turn");
+		assert.ok(lastTurn.miss?.lost >= 1_000_000, `the miss after a refresh is ledgered: ${JSON.stringify(lastTurn)}`);
+
+		// A timer that fires late, as after the machine slept, finds the cache gone and sends nothing.
+		const slept = await toolHost("sleep", "idle");
+		await park(slept, "toolu_sleep");
+		try {
+			Date.now = () => now() + 600_000;
+			await quietAfter(slots.at(-1), "an expired cache is not refreshed");
+		} finally { Date.now = now; }
+
+		// An abort ends the wait and its refreshes.
+		const stopped = await toolHost("abort", "idle");
+		const controller = new AbortController();
+		await park(stopped, "toolu_abort", { signal: controller.signal });
+		const pendingAbort = slots.at(-1);
+		controller.abort();
+		assert.equal(pendingAbort.cancelled, true, "an abort cancels the pending refresh at once");
+		await quietAfter(pendingAbort, "an aborted tool wait is not refreshed");
+
+		const disabled = await toolHost("off", "off");
+		await park(disabled, "toolu_off");
+		await quietAfter(slots.at(-1), "cache warming off covers tool waits");
 	} finally {
 		globalThis.setTimeout = schedule;
 		globalThis.clearTimeout = unschedule;
@@ -2696,6 +2931,7 @@ if (!ompWarmsBridge) {
 		writeFileSync(configPath, originalConfig);
 	}
 	console.log("ok   on OMP 19.5+ the bridge sends its own idle refreshes, rearms after a hit, and honours turns, economics and Cache Warming off");
+	console.log("ok   a conversation blocked in a tool call is refreshed until its result, an abort, the spend limit or 30 minutes");
 }
 {
 	const directory = join(agentDir, "journal-lifecycle");

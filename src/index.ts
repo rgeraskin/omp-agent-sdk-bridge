@@ -1596,9 +1596,40 @@ function responseText(c: QueryContext): string {
 	return text;
 }
 
+/**
+ * Keep only the blocks that pass. OMP rebuilds the reply from the events it was sent, so a block
+ * removed silently comes back in OMP's final reply, a removed tool call still runs, and later
+ * content indexes point at the wrong blocks. A repeated `start` makes OMP begin again with nothing,
+ * so send it what is left. Redacted thinking and `fallback` blocks have no stream events.
+ */
+function withdrawBlocks(c: QueryContext, keep: (block: AssistantMessage["content"][number], index: number) => boolean): void {
+	const output = c.turnOutput!;
+	const shown = output.content.length;
+	output.content = output.content.filter(keep);
+	if (!c.turnStarted || output.content.length === shown) return;
+	const stream = c.currentPiStream!;
+	stream.push({ type: "start", partial: output });
+	for (const [contentIndex, block] of c.turnBlocks.entries()) {
+		const complete = block.index === undefined; // otherwise its own stop event ends it
+		if (block.type === "text") {
+			stream.push({ type: "text_start", contentIndex, partial: output });
+			if (block.text) stream.push({ type: "text_delta", contentIndex, delta: block.text, partial: output });
+			if (complete) stream.push({ type: "text_end", contentIndex, content: block.text, partial: output });
+		} else if (block.type === "thinking") {
+			stream.push({ type: "thinking_start", contentIndex, partial: output });
+			if (block.thinking) stream.push({ type: "thinking_delta", contentIndex, delta: block.thinking, partial: output });
+			if (complete) stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
+		} else if (block.type === "toolCall") {
+			stream.push({ type: "toolcall_start", contentIndex, partial: output });
+			const delta = getStreamingPartialJson(block);
+			if (delta) stream.push({ type: "toolcall_delta", contentIndex, delta, partial: output });
+			if (complete) stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+		}
+	}
+}
+
 function dropResponseProtectedThinking(c: QueryContext): void {
-	const { responseStart, turnOutput } = c;
-	turnOutput!.content = turnOutput!.content.filter((block, index) => index < responseStart || !isProtectedThinking(block));
+	withdrawBlocks(c, (block, index) => index < c.responseStart || !isProtectedThinking(block));
 }
 
 function toolArguments(value: unknown): Record<string, unknown> | undefined {
@@ -1622,18 +1653,23 @@ function noteServedModel(output: AssistantMessage, id: string | undefined): void
 	else delete output.upstreamModel; // back on the requested model
 }
 
-/** A client retry replaces a refused attempt. A server handoff continues from its text. */
-function discardAttempt(c: QueryContext, keepText: boolean): void {
-	const output = c.turnOutput!;
-	output.content = output.content.filter((block, i) => i < c.responseStart ||
-		(keepText && (block.type === "text" || block.type === "fallback")));
-	for (const id of c.turnToolCallIds) {
+/** Answer the handlers of withdrawn calls, and keep the other calls paired with theirs. */
+function withdrawToolCalls(c: QueryContext, withdrawn: readonly string[]): void {
+	for (const id of withdrawn) {
 		c.pendingToolCalls.get(id)?.resolve(WITHDRAWN_TOOL_CALL);
 		c.pendingToolCalls.delete(id);
 	}
-	c.turnToolCallIds = [];
-	c.turnSawToolCall = false;
-	c.nextHandlerIdx = 0;
+	const kept = (id: string) => !withdrawn.includes(id);
+	c.nextHandlerIdx = c.turnToolCallIds.slice(0, c.nextHandlerIdx).filter(kept).length;
+	c.turnToolCallIds = c.turnToolCallIds.filter(kept);
+	if (!c.turnToolCallIds.length) c.turnSawToolCall = false;
+}
+
+/** A client retry replaces a refused attempt. A server handoff continues from its text. */
+function discardAttempt(c: QueryContext, keepText: boolean): void {
+	withdrawBlocks(c, (block, i) => i < c.responseStart ||
+		(keepText && (block.type === "text" || block.type === "fallback")));
+	withdrawToolCalls(c, c.turnToolCallIds);
 }
 
 function replaceRefusal(c: QueryContext): void {
@@ -1642,10 +1678,12 @@ function replaceRefusal(c: QueryContext): void {
 	c.failedResponse = undefined;
 	c.resultError = undefined;
 	c.turnOutput!.stopReason = "stop";
-	c.turnStarted = false; // another start event resets OMP's partial reply
 }
 
 function applyFallback(c: QueryContext, { from, to }: { from: { model: string }; to: { model: string } }): void {
+	// One handoff can arrive both as a stream event and as a complete message.
+	const last = c.turnBlocks.at(-1);
+	if (last?.type === "fallback" && last.from.model === from.model && last.to.model === to.model) return;
 	discardAttempt(c, true);
 	c.turnBlocks.push({ type: "fallback", from, to });
 	noteServedModel(c.turnOutput!, to.model);
@@ -1655,7 +1693,8 @@ function applyFallback(c: QueryContext, { from, to }: { from: { model: string };
 function retractBlocks(c: QueryContext, uuids: readonly string[]): void {
 	const kept = (block: object) => !uuids.includes(c.blockUuids.get(block)!);
 	c.responseStart = c.turnBlocks.slice(0, c.responseStart).filter(kept).length;
-	c.turnOutput!.content = c.turnBlocks.filter(kept);
+	withdrawToolCalls(c, c.turnBlocks.filter((block) => block.type === "toolCall" && !kept(block)).map((block) => block.id));
+	withdrawBlocks(c, kept);
 }
 
 function finishToolBatch(c: QueryContext): void {
@@ -1667,7 +1706,9 @@ function finishToolBatch(c: QueryContext): void {
 	}
 	if (c.toolsDisabled || output.stopReason === "length" || c.resultError || c.turnBlocks.some((block) =>
 		block.type === "toolCall" && block.index !== undefined)) {
-		output.content = output.content.filter((block) => block.type !== "toolCall");
+		// failTurn drops the calls of a failed batch. OMP is left with a call cut by the output limit on
+		// purpose: it never runs it, but asks Claude to split the work and continues the turn.
+		if (output.stopReason === "length") output.content = output.content.filter((block) => block.type !== "toolCall");
 		c.terminalTurn = true;
 		if (c.toolsDisabled) c.resultError = SIDE_TOOL_ERROR;
 		else if (output.stopReason !== "length") c.resultError ??= "Claude Code returned incomplete or invalid tool arguments";
@@ -1782,11 +1823,11 @@ function processStreamEvent(
 	if (event?.type === "message_start") {
 		replaceRefusal(c);
 		noteServedModel(c.turnOutput, event.message?.model);
+		clearOpenBlockIndices(c);
 		if (c.streamedResponse && !c.streamedStop) {
-			c.turnOutput.content = c.turnOutput.content.filter((block, index) =>
+			withdrawBlocks(c, (block, index) =>
 				index < c.responseStart || (block.type !== "toolCall" && !isProtectedThinking(block)));
 		}
-		clearOpenBlockIndices(c);
 		c.responseStart = c.turnBlocks.length;
 		c.streamResponseId = event.message?.id;
 		c.lastAssistantUuid = undefined;
@@ -1942,6 +1983,8 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		// The SDK emits each complete block before that block's stop event.
 		if (!assistantMsg.id || assistantMsg.id === c.streamResponseId) {
 			const completed = assistantMsg.content[0];
+			// Claude Code relays this block only as a complete message, without stream events.
+			if (completed?.type === "fallback") return applyFallback(c, completed);
 			let index = c.turnBlocks.length - 1;
 			while (index >= c.responseStart && c.turnBlocks[index].index === undefined) index--;
 			const open = index >= c.responseStart ? c.turnBlocks[index] : undefined;
@@ -1960,9 +2003,9 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		c.replacementPrefix = responseText(c);
 		c.streamedResponse = false;
 		c.turnSawToolCall = false;
-		output.content = output.content.filter((block, index) =>
-			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 		clearOpenBlockIndices(c);
+		withdrawBlocks(c, (block, index) =>
+			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 	}
 	c.streamResponseId = assistantMsg.id;
 	c.turnToolCallIds = [];
@@ -3085,12 +3128,11 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 		// partial work that is not part of the message stays in the transcript.
 		if (queryCtx.failedResponse === "schema_enforcement_failed") {
 			// Only the failed response is invalid. A queued steer may follow a complete reply.
-			queryCtx.turnOutput.content.splice(queryCtx.responseStart);
+			withdrawBlocks(queryCtx, (_block, index) => index < queryCtx.responseStart);
 			if (schemaRetry) markSchemaFailure(queryCtx.turnOutput);
 		} else if (planLimit || queryCtx.turnSawToolCall) {
-			queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter(
-				(block) => block.type !== "toolCall" && !(planLimit && block.type === "text" && isPlanLimitRefusal(block.text, msg)),
-			);
+			withdrawBlocks(queryCtx, (block) =>
+				block.type !== "toolCall" && !(planLimit && block.type === "text" && isPlanLimitRefusal(block.text, msg)));
 		}
 		queryCtx.turnOutput.stopReason = "error";
 		queryCtx.turnOutput.errorMessage = msg;

@@ -305,6 +305,156 @@ console.log("ok   SDK block interleaving, replacement replies, and truncation pr
 	assert.equal(late.upstreamModel, other, "a completed message naming the first model does not undo the handoff");
 }
 console.log("ok   fallback keeps accepted tools and usage, retracts refused attempts and still stops on Extra Usage");
+
+// One response as Claude Code 2.1.358 relays it. Each finished block also comes as a complete message
+// just before its stop event, and a `fallback` block comes only that way; it names the declined
+// calls and the thinking before them. Without a stop reason the connection broke in the last
+// block: that one has no complete message, and an unfinished call has no stop event either.
+let frameCount = 0;
+function responseFrames(id, blocks, stopReason, supersedes) {
+	const event = (value) => ({ type: "stream_event", event: value });
+	const start = ({ type, ...block }) => type === "text" ? { type, text: "" } : type === "thinking" ? { type, thinking: "" }
+		: type === "tool_use" ? { type, ...block, input: {} } : { type, ...block };
+	const deltas = (block, cut) => block.type === "text" ? [{ type: "text_delta", text: block.text }]
+		: block.type === "thinking" ? [{ type: "thinking_delta", thinking: block.thinking }, ...(cut ? [] : [{ type: "signature_delta", signature: block.signature }])]
+		: block.type === "tool_use" ? [{ type: "input_json_delta", partial_json: JSON.stringify(block.input).slice(0, cut ? -6 : undefined) }] : [];
+	const complete = (block, extra) => ({ type: "assistant", uuid: `frame-${frameCount++}`, message: { id, content: [block] }, ...extra });
+	let declined = [];
+	return [
+		event({ type: "message_start", message: { id } }),
+		...blocks.flatMap((block, index) => {
+			if (block.type === "fallback") {
+				const named = declined.some(({ message }) => message.content[0].type === "tool_use");
+				const message = complete(block, named ? { supersedes: declined.map(({ uuid }) => uuid) } : {});
+				declined = [];
+				return [message];
+			}
+			const cut = !stopReason && index === blocks.length - 1;
+			const frames = [event({ type: "content_block_start", index, content_block: start(block) }),
+				...deltas(block, cut).map((delta) => event({ type: "content_block_delta", index, delta }))];
+			if (!cut) {
+				const message = complete(block, supersedes ? { supersedes } : {});
+				if (block.type !== "text") declined.push(message);
+				frames.push(message);
+			}
+			return cut && block.type === "tool_use" ? frames : [...frames, event({ type: "content_block_stop", index })];
+		}),
+		...(stopReason ? [event({ type: "message_delta", delta: { stop_reason: stopReason } })] : []),
+		event({ type: "message_stop" }),
+	];
+}
+const textBlock = (text) => ({ type: "text", text });
+const signedBlock = (thinking) => ({ type: "thinking", thinking, signature: `sig ${thinking}` });
+const callBlock = (id, input = {}, tool = "read") => ({ type: "tool_use", id, name: `mcp__custom-tools__${tool}`, input });
+const fallbackBlock = { type: "fallback", from: { model: "claude-haiku-5-5" }, to: { model: "claude-opus-4-8" } };
+{
+	// The bridge withdraws blocks it has already streamed when a reply is cut off, refused, handed
+	// to another model or superseded. OMP rebuilds the reply from the streamed events, so it must
+	// end up with the same content as the bridge, in its live preview and in the final message.
+	const redacted = { type: "redacted_thinking", data: "b3BhcXVl" };
+	const [one, two, partial] = ["One.", "Two.", "Partial"].map(textBlock);
+	const idea = signedBlock("old idea");
+	const retry = [...responseFrames("retry", [two], "end_turn"), success("Two.")];
+	const final = (id, ...content) => ({ type: "assistant", uuid: `whole-${id}`, message: { id, content } });
+	const isFallback = (frame) => frame.message?.content[0].type === "fallback";
+	/** The `fallback` block as the Messages API streams it. */
+	const streamed = (frame) => isFallback(frame) ? [{ type: "stream_event", event: { type: "content_block_start", index: 9, content_block: fallbackBlock } },
+		{ type: "stream_event", event: { type: "content_block_stop", index: 9 } }] : [frame];
+	const superseded = (frames) => frames.flatMap((frame) => frame.type === "assistant" ? [frame.uuid] : []);
+	const bad = responseFrames("bad", [textBlock("Bad.")], "end_turn");
+	const failed = { ...success(""), subtype: "error_during_execution", is_error: true, errors: ["stream closed before message_stop"] };
+	/** Move the end of a call's arguments behind its complete message, so blocks are withdrawn between the two. */
+	const splitArguments = (frames) => frames.flatMap((frame, i) => {
+		const json = (f) => f?.event?.delta?.partial_json;
+		const part = (f, ...range) => ({ ...f, event: { ...f.event, delta: { ...f.event.delta, partial_json: json(f).slice(...range) } } });
+		return json(frame) ? [part(frame, 0, 5)] : json(frames[i - 1]) ? [frame, part(frames[i - 1], 5)] : [frame];
+	});
+	const shape = (content) => content.filter((b) => b.type !== "fallback" && b.type !== "redactedThinking")
+		.map((b) => b.type === "toolCall" ? `call ${b.id}` : `${b.type} ${b.text ?? b.thinking}`);
+	const apiKey = await registry.getApiKey(model);
+	for (const [name, batch, expected, restarts] of [
+		["cut off, retried", [...responseFrames("cut", [idea, partial]), ...responseFrames("retry", [signedBlock("new idea"), two], "end_turn"), success("Two.")],
+			["text Partial", "thinking new idea", "text Two."], 1],
+		["cut off after redacted thinking", [...responseFrames("cut", [redacted, partial]), ...retry], ["text Partial", "text Two."], 1],
+		["cut off with nothing kept", [...responseFrames("cut", [idea, callBlock("cut", { path: "abcdef" })]), ...retry], ["text Two."], 1],
+		["cut off, replaced whole", [...responseFrames("cut", [idea, partial]), final("whole", textBlock("Partial and full.")), success("Partial and full.")],
+			["text Partial", "text  and full."], 1],
+		["cut off, replaced by the result", [...responseFrames("cut", [idea, partial]), success("Partial and full.")], ["text Partial", "text  and full."], 1],
+		["cut off in a call", [...responseFrames("cut", [one, callBlock("cut", { path: "abcdef" })]), ...retry], ["text One.", "text Two."], 1],
+		["cut off in unsigned thinking", [...responseFrames("cut", [idea, one, signedBlock("unfinished")]), ...retry], ["text One.", "thinking unfinished", "text Two."], 1],
+		["cut off twice", [...responseFrames("cut", [idea, one]), ...responseFrames("again", [idea, partial]), ...retry], ["text One.", "text Partial", "text Two."], 2],
+		["cut off with nothing to withdraw", [...responseFrames("cut", [partial]), ...retry], ["text Partial", "text Two."], 0],
+		["fallback before text", [...responseFrames("a", [idea, one, callBlock("declined"), fallbackBlock, two], "end_turn"), success("One.Two.")],
+			["text One.", "text Two."], 1],
+		["fallback before a call", [...responseFrames("a", [idea, redacted, one, callBlock("declined"), fallbackBlock, signedBlock("new idea"), callBlock("kept")], "tool_use")],
+			["text One.", "thinking new idea", "call kept"], 1],
+		["two fallbacks", [...responseFrames("a", [idea, one, { ...fallbackBlock, to: { model: "claude-opus-5" } }, callBlock("declined"), partial, { ...fallbackBlock, from: { model: "claude-opus-5" } }, two, callBlock("kept")], "tool_use")],
+			["text One.", "text Partial", "text Two.", "call kept"], 2],
+		["fallback before any output", [...responseFrames("a", [fallbackBlock, two, callBlock("kept")], "tool_use")], ["text Two.", "call kept"], 0],
+		["fallback as a stream event", [...responseFrames("a", [idea, one, callBlock("declined"), fallbackBlock, two], "end_turn").flatMap(streamed), success("One.Two.")],
+			["text One.", "text Two."], 1],
+		["fallback in both forms", [...responseFrames("a", [idea, one, callBlock("declined"), fallbackBlock, two], "end_turn").flatMap((frame) => [...streamed(frame), ...(isFallback(frame) ? [frame] : [])]),
+			success("One.Two.")], ["text One.", "text Two."], 1],
+		["fallback in a whole reply", [final("a", idea, one, callBlock("declined"), fallbackBlock, two), success("One.Two.")], ["text One.", "text Two."], 1],
+		["refused", [...responseFrames("a", [one, callBlock("declined")], "refusal"), { ...success("declined"), stop_reason: "refusal" }], ["text One."], 1],
+		["refused after a reply, retried", [...responseFrames("z", [one], "max_tokens"), ...responseFrames("a", [partial, callBlock("declined")], "refusal"), ...retry],
+			["text One.", "text Two."], 2],
+		["refused before any output, retried", [...responseFrames("a", [], "refusal"), ...retry], ["text Two."], 0],
+		["superseded", [...bad, ...responseFrames("b", [two], "end_turn", superseded(bad)), success("Two.")], ["text Two."], 1],
+		["superseded while a call is open", [...bad, ...responseFrames("b", [callBlock("kept", { path: "a" })], "tool_use", superseded(bad))], ["call kept"], 1],
+		["superseded between a call's arguments", [...bad, ...splitArguments(responseFrames("b", [callBlock("kept", { path: "abcdef" })], "tool_use", superseded(bad)))], ["call kept"], 1],
+		["superseded call in the same reply", responseFrames("a", [callBlock("dropped"), callBlock("kept")], "tool_use")
+			.map((frame, i, frames) => frame.message?.content[0].id === "kept" ? { ...frame, supersedes: superseded(frames).slice(0, 1) } : frame), ["call kept"], 1],
+		["superseded after a complete call", [...bad, ...responseFrames("b", [callBlock("kept"), callBlock("kept too")], "tool_use")
+			.map((frame) => frame.message?.content[0].id === "kept too" ? { ...frame, supersedes: superseded(bad) } : frame)], ["call kept", "call kept too"], 1],
+		["superseded whole", [final("bad", textBlock("Bad.")), { ...final("b", two), supersedes: ["whole-bad"] }, success("Two.")], ["text Two."], 1],
+		["failed after a complete call", [...responseFrames("a", [one, callBlock("dropped"), partial]), failed], ["text One.", "text Partial"], 1],
+		["failed on an incomplete call", [...responseFrames("a", [one, callBlock("dropped"), callBlock("cut", { path: "abcdef" })]).slice(0, -1), ...responseFrames("a", [], "tool_use").slice(1)], ["text One."], 1],
+		["schema failure after a reply", [...responseFrames("z", [one], "max_tokens"), ...responseFrames("a", [partial], "schema_enforcement_failed"),
+			{ ...success(""), stop_reason: "schema_enforcement_failed" }], ["text One."], 1],
+	]) {
+		const sessionId = `withdrawn-${name}`;
+		messages = batch;
+		const stream = registered.streamSimple(model, context, { sessionId, cwd: agentDir });
+		let starts = 0;
+		let sent = "";
+		let json = [];
+		for await (const e of stream) {
+			if (e.type === "start") { starts++; sent = ""; json = []; }
+			else if (e.type === "text_delta") sent += e.delta;
+			else if (e.type === "toolcall_delta") json[e.contentIndex] = (json[e.contentIndex] ?? "") + e.delta;
+			// A call that was complete before a restart is sent again without deltas.
+			else if (e.type === "toolcall_end" && json[e.contentIndex]) {
+				assert.equal(json[e.contentIndex], JSON.stringify(e.toolCall.arguments), `${name}: argument deltas since the last start`);
+			}
+		}
+		const own = await stream.result();
+		assert.equal(sent, own.content.map((b) => b.text ?? "").join(""), `${name}: older OMP takes text from deltas only`);
+		assert.deepEqual(shape(own.content), expected, `${name}: bridge`);
+		if (name.includes("fallback")) {
+			assert.equal(own.content.filter((b) => b.type === "fallback").length, name === "two fallbacks" ? 2 : 1, `${name}: handoffs`);
+			assert.equal(own.upstreamModel, fallbackBlock.to.model, `${name}: serving model`);
+			assert.equal(own.stopReason, expected.includes("call kept") ? "toolUse" : "stop", `${name}: stop reason`);
+		}
+		await new Promise(setImmediate);
+
+		const reply = streamSimple(model, context, { apiKey, sessionId: `${sessionId}-omp`, cwd: agentDir });
+		let live;
+		let unended = 0;
+		for await (const e of reply) {
+			if ("partial" in e) live = shape(e.partial.content);
+			if (e.type === "start") unended = 0;
+			else if (e.type === "toolcall_start") unended++;
+			else if (e.type === "toolcall_end") unended--;
+		}
+		assert.deepEqual(shape((await reply.result()).content), expected, `${name}: OMP`);
+		assert.deepEqual(live, expected, `${name}: OMP's live preview`);
+		assert.equal(unended, 0, `${name}: a call is sent whole`);
+		assert.equal(starts, 1 + restarts, `${name}: start events`);
+		await new Promise(setImmediate);
+	}
+}
+console.log("ok   OMP drops every block the bridge withdraws, live and final, and keeps the rest once");
 {
 	// OMP 19.4.9+ shows "waiting for a response" 20s into a request unless frames reach
 	// its trace; Claude Code owns the HTTP stream, so the bridge reports them.
@@ -3240,6 +3390,111 @@ if (btwReads) console.log("ok   cancellation, replacement and session changes re
 	});
 }
 console.log("ok   OMP retries schema failures within its cap without repeating completed tools");
+{
+	const { z } = await import("zod");
+	const call = (id) => callBlock(id, { id }, "fixture_once");
+	const bad = responseFrames("bad", [textBlock("Bad.")], "end_turn");
+	const cutOff = responseFrames("cut", [textBlock("Partial"), call("/data/project/build-output")]);
+	const kept = responseFrames("kept", [call("kept")], "tool_use");
+	for (const [name, batch, expected] of [
+		["declined", responseFrames("a", [textBlock("One."), call("withdrawn"), fallbackBlock, call("kept")], "tool_use"), ["kept"]],
+		["declined, then text", [...responseFrames("a", [call("withdrawn"), fallbackBlock, textBlock("One.")], "end_turn"), success("One.")], []],
+		["refused, then retried", [...responseFrames("a", [call("withdrawn")], "refusal"), ...kept], ["kept"]],
+		["cut off", [...cutOff, ...kept], ["kept"]],
+		["superseded", [...bad, ...responseFrames("b", [call("kept")], "tool_use", [bad.find((frame) => frame.uuid).uuid])], ["kept"]],
+		// OMP runs the complete calls it still holds when a reply fails with an error like this one.
+		["failed", [...responseFrames("a", [call("withdrawn"), textBlock("Partial")]), { ...success(""), subtype: "error_during_execution", is_error: true, errors: ["JSON Parse error: Unexpected EOF"] }], []],
+	]) {
+		const executed = [];
+		await withSessionTool({
+			name: "fixture_once", settings: { "retry.enabled": false }, parameters: z.object({ id: z.string() }),
+			execute: async (_id, args) => {
+				executed.push(args.id);
+				return { content: [{ type: "text", text: "ran" }], details: {} };
+			},
+		}, async (session) => {
+			messages = async function* (closed) {
+				yield* batch;
+				if (!expected.length) return;
+				await Promise.race([closed, withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+					client.callTool({ name: "fixture_once", arguments: { id: "kept" } }, undefined, { signal: AbortSignal.timeout(2000) }))]);
+				yield success("done");
+			};
+			await session.prompt("Use the fixture.");
+		});
+		assert.deepEqual(executed, expected, `${name}: executed calls`);
+	}
+}
+console.log("ok   OMP runs a kept call once and never a declined, refused, cut-off or dropped one");
+/** Yields the frames and starts each named call right after its complete message, as Claude Code does. */
+async function* withHandlers(frames, results, tool = "read") {
+	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+	const { instance } = queries.at(-1).options.mcpServers["custom-tools"];
+	await instance.connect(serverSide);
+	const client = new Client({ name: "claude-code", version: "1" });
+	await client.connect(clientSide);
+	for (const frame of frames) {
+		yield frame;
+		const block = frame.message?.content?.[0];
+		if (block?.type !== "tool_use") continue;
+		results[block.id] = client.callTool({ name: tool, arguments: block.input }, undefined, { signal: AbortSignal.timeout(2000) })
+			.then(({ content }) => content[0].text, (error) => error.message);
+		await new Promise(setImmediate);
+	}
+	for (const id of Object.keys(results)) results[id] = await results[id];
+	await client.close();
+	await instance.close();
+}
+{
+	// Claude Code withdraws the second of three calls while the first two wait for their results.
+	const options = { apiKey: await registry.getApiKey(model), sessionId: "superseded-waiting-call", cwd: agentDir };
+	const frames = responseFrames("a", ["first", "dropped", "last"].map((id) => callBlock(id)), "tool_use");
+	const complete = (id) => frames.find((frame) => frame.message?.content?.[0].id === id);
+	complete("last").supersedes = [complete("dropped").uuid];
+	const results = {};
+	messages = async function* () {
+		yield* withHandlers(frames, results);
+		yield* responseFrames("b", [textBlock("Done.")], "end_turn");
+		yield success("Done.");
+	};
+	const reply = await streamSimple(model, context, options).result();
+	const query = queries.at(-1);
+	const answer = await streamSimple(model, { ...context, messages: [...context.messages, reply,
+		...["first", "last"].map((id) => toolResult(id, `result of ${id}`))] }, options).result();
+	await new Promise(setImmediate);
+	assert.deepEqual(reply.content.map((b) => b.id), ["first", "last"]);
+	assert.ok(queries.at(-1) === query, "the results go to the running query");
+	assert.deepEqual(results, { first: "result of first", dropped: "This tool call was withdrawn", last: "result of last" });
+	assert.equal(answer.content.at(-1)?.text, "Done.", answer.errorMessage);
+}
+console.log("ok   withdrawing one call of a batch answers its handler and leaves the others their own results");
+{
+	// A call cut by the output limit is not withdrawn from OMP: OMP answers it with advice to split the
+	// work and continues the turn. Without the call, OMP would end the turn as truncated.
+	const { z } = await import("zod");
+	const executed = [];
+	await withSessionTool({
+		sessionManager: SessionManager.create(agentDir, join(agentDir, "journal-output-limit")),
+		name: "fixture_limit", settings: { "retry.enabled": false }, parameters: z.object({ id: z.string() }),
+		execute: async (_id, args) => {
+			executed.push(args.id);
+			return { content: [{ type: "text", text: "ran" }], details: {} };
+		},
+	}, async (session) => {
+		const call = (id) => callBlock(id, { id }, "fixture_limit");
+		let requests = 0;
+		messages = async function* () {
+			if (!requests++) return yield* [...responseFrames("a", [textBlock("One."), call("too large")]).slice(0, -1), ...responseFrames("a", [], "max_tokens").slice(1)];
+			yield* withHandlers(responseFrames("b", [call("smaller")], "tool_use"), {}, "fixture_limit");
+			yield* responseFrames("c", [textBlock("Done.")], "end_turn");
+			yield success("Done.");
+		};
+		await session.prompt("Write it.");
+		assert.equal(session.messages.at(-1).content.at(-1)?.text, "Done.");
+	});
+	assert.deepEqual(executed, ["smaller"]);
+}
+console.log("ok   OMP recovers from a tool call cut by the output limit and never runs it");
 
 {
 	const { z } = await import("zod");

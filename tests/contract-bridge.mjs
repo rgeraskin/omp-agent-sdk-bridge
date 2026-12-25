@@ -3495,6 +3495,34 @@ console.log("ok   withdrawing one call of a batch answers its handler and leaves
 	assert.deepEqual(executed, ["smaller"]);
 }
 console.log("ok   OMP recovers from a tool call cut by the output limit and never runs it");
+{
+	// OMP drops the `fallback` marker from the reply it stores. That is not a history change, so the
+	// kept call's result must go to the running query instead of closing it and rebuilding the session.
+	const apiKey = await registry.getApiKey(model);
+	for (const [name, blocks] of [
+		["no fallback", [textBlock("One."), callBlock("kept")]],
+		["fallback", [textBlock("One."), callBlock("declined"), fallbackBlock, callBlock("kept")]],
+		["fallback, then signed thinking", [signedBlock("old idea"), fallbackBlock, signedBlock("new idea"), callBlock("kept")]],
+	]) {
+		const options = { apiKey, sessionId: `kept-query-${name}`, cwd: agentDir };
+		let result;
+		messages = async function* (closed) {
+			yield* responseFrames("a", blocks, "tool_use");
+			result = await Promise.race([closed, withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+				client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }))]);
+			yield* responseFrames("b", [textBlock("Done.")], "end_turn");
+			yield success("Done.");
+		};
+		const reply = await streamSimple(model, context, options).result();
+		const query = queries.at(-1);
+		const answer = await streamSimple(model, { ...context, messages: [...context.messages, reply, toolResult("kept", "kept result")] }, options).result();
+		await new Promise(setImmediate);
+		assert.ok(queries.at(-1) === query, `${name}: no new query`);
+		assert.equal(result?.content[0].text, "kept result", `${name}: result`);
+		assert.equal(answer.content.at(-1)?.text, "Done.", `${name}: ${answer.errorMessage}`);
+	}
+}
+console.log("ok   a call after a fallback returns its result to the running query");
 
 {
 	const { z } = await import("zod");

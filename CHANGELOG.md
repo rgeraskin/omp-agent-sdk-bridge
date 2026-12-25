@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When a connection breaks in the middle of a tool call and Claude Code retries, stop OMP from running the unfinished call with truncated arguments.
 - When another model takes over partway through a reply, stop OMP from running the declined tool calls, and end a text answer normally.
 - When a reply is retried, replaced or fails partway, stop OMP from showing text twice that Claude sent once, bringing back withdrawn text or thinking, and running a kept call twice. Text that the retry itself repeats still appears twice.
+- Keep the running Claude Code session when a tool call follows a model switch, instead of rebuilding it for the tool result.
 
 ## [0.11.10] - 2026-12-25
 

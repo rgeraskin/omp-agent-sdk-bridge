@@ -346,6 +346,9 @@ function responseFrames(id, blocks, stopReason, supersedes) {
 const textBlock = (text) => ({ type: "text", text });
 const signedBlock = (thinking) => ({ type: "thinking", thinking, signature: `sig ${thinking}` });
 const callBlock = (id, input = {}, tool = "read") => ({ type: "tool_use", id, name: `mcp__custom-tools__${tool}`, input });
+/** Claude Code's own message when the connection breaks after a finished call, before the stop reason. */
+const connectionLost = { type: "assistant", uuid: "lost", error: "server_error", message: { id: "lost", model: "<synthetic>", stop_reason: "tool_use",
+	content: [{ type: "text", text: "API Error: Connection lost mid-response. The response above may be incomplete." }] } };
 const fallbackBlock = { type: "fallback", from: { model: "claude-haiku-5-5" }, to: { model: "claude-opus-4-8" } };
 {
 	// The bridge withdraws blocks it has already streamed when a reply is cut off, refused, handed
@@ -410,6 +413,8 @@ const fallbackBlock = { type: "fallback", from: { model: "claude-haiku-5-5" }, t
 		["superseded whole", [final("bad", textBlock("Bad.")), { ...final("b", two), supersedes: ["whole-bad"] }, success("Two.")], ["text Two."], 1],
 		["failed after a complete call", [...responseFrames("a", [one, callBlock("dropped"), partial]), failed], ["text One.", "text Partial"], 1],
 		["failed on an incomplete call", [...responseFrames("a", [one, callBlock("dropped"), callBlock("cut", { path: "abcdef" })]).slice(0, -1), ...responseFrames("a", [], "tool_use").slice(1)], ["text One."], 1],
+		["fallback, then broken after a call", [...responseFrames("a", [one, callBlock("declined"), fallbackBlock, callBlock("kept"), partial]), connectionLost],
+			["text One.", "call kept"], 2],
 		["schema failure after a reply", [...responseFrames("z", [one], "max_tokens"), ...responseFrames("a", [partial], "schema_enforcement_failed"),
 			{ ...success(""), stop_reason: "schema_enforcement_failed" }], ["text One."], 1],
 	]) {
@@ -453,6 +458,15 @@ const fallbackBlock = { type: "fallback", from: { model: "claude-haiku-5-5" }, t
 		assert.equal(starts, 1 + restarts, `${name}: start events`);
 		await new Promise(setImmediate);
 	}
+}
+for (const [name, blocks, stop_reason] of [
+	["no finished call", [textBlock("One."), callBlock("cut", { path: "abcdef" })], "tool_use"],
+	["another stop reason", [callBlock("finished"), textBlock("Partial")], "stop_sequence"],
+]) {
+	// Claude Code waits for no tool result here, so nothing may run.
+	const reply = await run([...responseFrames("a", blocks), { ...connectionLost, message: { ...connectionLost.message, stop_reason } }]);
+	assert.equal(reply.stopReason, "error", `error message with ${name}`);
+	assert.ok(!reply.content.some((b) => b.type === "toolCall"), `error message with ${name}: no call is left`);
 }
 console.log("ok   OMP drops every block the bridge withdraws, live and final, and keeps the rest once");
 {
@@ -3495,6 +3509,52 @@ console.log("ok   withdrawing one call of a batch answers its handler and leaves
 	assert.deepEqual(executed, ["smaller"]);
 }
 console.log("ok   OMP recovers from a tool call cut by the output limit and never runs it");
+{
+	// The connection breaks after a finished call, before the stop reason. Claude Code reports that with a
+	// message of its own, keeps the finished calls, waits for their results and then sends the next request.
+	const { z } = await import("zod");
+	const call = (id) => callBlock(id, { id }, "fixture_broken");
+	const start = [signedBlock("idea"), textBlock("One."), call("first")];
+	/** The last block started, but the connection broke before its first delta. */
+	const noDelta = (frames) => frames.filter(({ event }) => event?.delta?.text !== "" && event?.delta?.thinking !== "");
+	const finished = responseFrames("a", start, "tool_use").filter((frame) => frame.event?.type !== "message_delta");
+	for (const [name, frames, calls, content] of [
+		["right after the call", finished, ["first"], ["idea", "One.", "first"]],
+		["in later text", responseFrames("a", [...start, textBlock("Cut")]), ["first"], ["idea", "One.", "first"]],
+		["as later text starts", noDelta(responseFrames("a", [...start, textBlock("")])), ["first"], ["idea", "One.", "first"]],
+		["as later thinking starts", noDelta(responseFrames("a", [...start, signedBlock("")])), ["first"], ["idea", "One.", "first"]],
+		["after an output limit", [...responseFrames("z", [textBlock("Long.")], "max_tokens"), ...finished], ["first"], ["Long.", "idea", "One.", "first"]],
+		["in a second call", responseFrames("a", [...start, call("/data/project/build-output")]), ["first"], ["idea", "One.", "first"]],
+		["after a second call", responseFrames("a", [...start, call("second")], "tool_use").filter((frame) => frame.event?.type !== "message_delta"),
+			["first", "second"], ["idea", "One.", "first", "second"]],
+	]) {
+		const executed = [];
+		const results = {};
+		const before = queries.length;
+		await withSessionTool({
+			name: "fixture_broken", settings: { "retry.enabled": false }, parameters: z.object({ id: z.string() }),
+			execute: async (_id, args) => {
+				executed.push(args.id);
+				return { content: [{ type: "text", text: `result of ${args.id}` }], details: {} };
+			},
+		}, async (session) => {
+			messages = async function* () {
+				yield* withHandlers([...frames, connectionLost], results, "fixture_broken");
+				yield* withHandlers(responseFrames("b", [call("retried")], "tool_use"), results, "fixture_broken");
+				yield* responseFrames("c", [textBlock("Done.")], "end_turn");
+				yield success("Done.");
+			};
+			await session.prompt("Use the fixture.");
+			const [first, , ...rest] = session.messages.filter((m) => m.role !== "toolResult").slice(1).map((m) => m.content.map((b) => b.id ?? b.text ?? b.thinking));
+			assert.deepEqual(first, content, `${name}: the interrupted reply`);
+			assert.deepEqual(rest, [["Done."]], `${name}: the answer`);
+		});
+		assert.deepEqual(executed, [...calls, "retried"], `${name}: executed calls`);
+		assert.deepEqual(results, Object.fromEntries(executed.map((id) => [id, `result of ${id}`])), `${name}: results`);
+		assert.equal(queries.length, before + 1, `${name}: the query keeps running`);
+	}
+}
+console.log("ok   finished calls run and get their results when the connection breaks before the stop reason");
 {
 	// OMP drops the `fallback` marker from the reply it stores. That is not a history change, so the
 	// kept call's result must go to the running query instead of closing it and rebuilding the session.

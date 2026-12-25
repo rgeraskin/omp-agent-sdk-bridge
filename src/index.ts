@@ -1697,6 +1697,23 @@ function retractBlocks(c: QueryContext, uuids: readonly string[]): void {
 	withdrawBlocks(c, kept);
 }
 
+/**
+ * The connection broke after a finished call, before the stop reason. Claude Code says so in a message
+ * of its own, keeps the blocks it sent as complete messages and waits for the results of the finished
+ * calls before its next request. So end the reply here with the same blocks. Returns false when no
+ * call was finished.
+ */
+function finishBrokenToolBatch(c: QueryContext): boolean {
+	const cut = c.turnBlocks.slice(c.responseStart).filter((block) => block.type !== "fallback" && !c.blockUuids.has(block));
+	const cutCalls = cut.filter((block) => block.type === "toolCall").map((block) => block.id);
+	if (cutCalls.length === c.turnToolCallIds.length) return false;
+	withdrawToolCalls(c, cutCalls);
+	withdrawBlocks(c, (block) => !cut.includes(block));
+	setTurnStop(c, "tool_use"); // an earlier response may have ended at the output limit
+	finishToolBatch(c);
+	return true;
+}
+
 function finishToolBatch(c: QueryContext): void {
 	const output = c.turnOutput!;
 	if (c.failedResponse === "refusal") {
@@ -1965,6 +1982,7 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		rejectCaptureTool(c);
 		return;
 	}
+	if (message.error && assistantMsg.stop_reason === "tool_use" && c.streamedResponse && !c.streamedStop && finishBrokenToolBatch(c)) return;
 	const stream = c.currentPiStream!;
 	const output = c.turnOutput!;
 	if (assistantMsg.id && assistantMsg.id !== c.streamResponseId) replaceRefusal(c);

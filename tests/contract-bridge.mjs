@@ -3683,6 +3683,23 @@ console.log("ok   AskClaude ignores subagent stream_event stop/text and honors t
 	const answer = cost(other, 412, 264);
 	const refusal = cost(model.id, 535, 0);
 	const total = { ...success("from switched"), usage: usage(412, 264) };
+	// Recorded from Claude Code 2.1.358: only the first refused request keeps its category in the stream.
+	const refusedRequest = (id, details, notices, final, written = []) => [
+		event({ type: "message_start", message: { id, model: model.id, usage: usage(535, 1) } }),
+		...written.flatMap(content_block => [event({ type: "content_block_start", index: 0, content_block }), event({ type: "content_block_stop", index: 0 })]),
+		...notices,
+		event({ type: "message_delta", delta: { stop_reason: "refusal", stop_details: details }, usage: final }),
+		event({ type: "message_stop" }),
+	];
+	const clientRetry = (category, written) => [
+		...refusedRequest("refused-1", { type: "refusal", category }, [], usage(535, written ? 1 : 0), written),
+		{ type: "system", subtype: "informational", content: "continuing once" },
+		{ type: "user", isSynthetic: true, parent_tool_use_id: null, message: { role: "user", content: [{ type: "text", text: "stopped" }] } },
+		...refusedRequest("refused-2", null, [{ type: "system", subtype: "model_refusal_fallback", trigger: "refusal", direction: "retry", scope: "session",
+			original_model: model.id, fallback_model: other, api_refusal_category: category, retracted_message_uuids: [] }], { ...usage(535, 1), iterations: [] }, written),
+		...reply("retried", other, usage(412, 264)),
+		{ ...success("from retried"), usage: usage(1070, 264) },
+	];
 	try {
 		const config = JSON.parse(original);
 		// Hiding the fallback model from the picker must not hide its price.
@@ -3714,6 +3731,22 @@ console.log("ok   AskClaude ignores subagent stream_event stop/text and honors t
 			assert.match((await refresh()).errorMessage, /cache refresh/);
 			assert.equal(queries.length, sentBefore, "the requested model's cache is not refreshed after another model answered");
 		}
+		for (const [category, expected] of [["cyber", answer], ["bio", answer + 2 * refusal]]) {
+			const { result, brief } = await turn(clientRetry(category));
+			assert.equal(result.stopReason, "stop", result.errorMessage);
+			assert.equal(result.upstreamModel, other);
+			near(result.usage.cost.total, expected, `client-side retry, ${category}`);
+			assert.deepEqual(brief, [["turn", model.id, 535, 0], ["turn", model.id, 535, 0], ["turn", other, 412, 264]]);
+			const once = await rows(() => run(clientRetry(category), summaryContext, {}, provider));
+			near(once.result.usage.cost.total, expected, `one-shot client-side retry, ${category}`);
+			assert.deepEqual(once.brief, [["one-shot", model.id, 1070, 0], ["one-shot", other, 412, 264]]);
+		}
+		// One real token looks like the placeholder in the counts. Only the content block tells them apart.
+		for (const written of [{ type: "text", text: "" }, { type: "thinking", thinking: "", signature: "" }]) {
+			const { result, brief } = await turn(clientRetry("cyber", [written]));
+			near(result.usage.cost.total, answer + 2 * cost(model.id, 535, 1), `one refused ${written.type} token`);
+			assert.deepEqual(brief, [["turn", model.id, 535, 1], ["turn", model.id, 535, 1], ["turn", other, 412, 264]]);
+		}
 		const back = await turn([...reply("back", model.id, usage(20, 6, 50_000)), { ...success("from back"), usage: usage(20, 6, 50_000) }]);
 		assert.deepEqual(back.brief, [["turn", model.id, 20, 6]]);
 		assert.equal(back.added[0].miss, undefined);
@@ -3741,6 +3774,10 @@ console.log("ok   AskClaude ignores subagent stream_event stop/text and honors t
 		assert.deepEqual(mixed.brief.map(([kind, id, ...tokens]) => [kind, id.replace("[1m]", ""), ...tokens]), [["askclaude", model.id, 30, 3], ["askclaude", other, 40, 4]]);
 		const sticky = await ask([...reply("sticky", other, usage(40, 4)), { ...success("done"), usage: usage(41, 5) }]);
 		assert.deepEqual(sticky.brief, [["askclaude", other, 41, 5]], "one model keeps the SDK's own total");
+		const refused = await ask(clientRetry("bio"));
+		assert.deepEqual(refused.brief.map(([kind, id, ...tokens]) => [kind, id.replace("[1m]", ""), ...tokens]), [["askclaude", model.id, 1070, 0], ["askclaude", other, 412, 264]]);
+		const wrote = await ask(clientRetry("cyber", [{ type: "text", text: "" }]));
+		assert.deepEqual(wrote.brief.map(([, , ...tokens]) => tokens), [[1070, 2], [412, 264]]);
 		assert.deepEqual(sent(), ["1", "1"], "AskClaude carries both switches");
 		assert.ok(switches.every(name => process.env[name] === undefined), "OMP's own environment is untouched");
 	} finally {

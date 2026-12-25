@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- When Claude Code retries a refused request on another model, price each refused request by its own refusal category, in conversations and one-shot calls. 0.11.10 could leave out a billed refusal, or count a placeholder output token for a refusal that wrote nothing and so charge one that is free. The placeholder also no longer appears in the ledger. README now names the case that still can't be priced, a switch made by the API within one response, and says which refused attempts get a ledger row.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added

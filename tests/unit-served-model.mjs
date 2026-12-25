@@ -28,7 +28,10 @@ const stop = { type: "message_stop" };
 
 function reply(events, requested = REQUESTED) {
 	const usage = new ReplyUsage(requested);
-	for (const event of events) usage.observe({ type: "stream_event", event }, modelFor, price);
+	for (const event of events) {
+		if (event.type === "system") usage.retrying(event);
+		else usage.observe({ type: "stream_event", event }, modelFor, price);
+	}
 	return usage;
 }
 function ledger(events, requested = REQUESTED) {
@@ -119,6 +122,66 @@ test("a returned refusal follows the same rule", () => {
 		start(FALLBACK, report(20_000, 1), "b"), delta(report(20_000, 1000)), stop,
 	]);
 	assert.equal(retried.total.cost.total, 20_000 * 5 + 1000 * 25, "Anthropic's worked example, unbilled");
+});
+
+// Recorded from Claude Code 2.1.358. It asks the refusing model twice, then another one.
+// Only the first refusal keeps its category in the stream. The second comes as a system message
+// before its message_delta, which repeats message_start's output count when nothing was written.
+const TEXT = { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } };
+const refusalNotice = (api_refusal_category, extra = {}) => ({ type: "system", subtype: "model_refusal_fallback", trigger: "refusal", direction: "retry", scope: "session", original_model: REQUESTED, fallback_model: FALLBACK, api_refusal_category, ...extra });
+const clientRetry = ([first, second], { startOutput = 1, output = 0, notice = refusalNotice(second) } = {}) => [
+	start(REQUESTED, report(100, startOutput), "a"), ...(output ? [TEXT] : []),
+	delta(report(100, output), "refusal", { type: "refusal", category: first }), stop,
+	start(REQUESTED, report(100, startOutput), "b"), ...(output ? [TEXT] : []), notice,
+	delta(report(100, output || startOutput, { iterations: [] }), "refusal"), stop,
+	start(FALLBACK, report(100, 1), "c"), TEXT, delta(report(100, 10)), stop,
+];
+const RETRIED = 100 * 5 + 10 * 25;
+
+test("a client-side retry charges each refused request by its own category", () => {
+	for (const startOutput of [0, 1]) {
+		for (const [categories, billed] of [[["cyber", "cyber"], 0], [["bio", "bio"], 2], [["bio", "cyber"], 1], [["cyber", "bio"], 1], [["cyber", null], 0]]) {
+			const usage = reply(clientRetry(categories, { startOutput }));
+			assert.equal(usage.total.cost.total, RETRIED + billed * 100 * 10, `${categories} after message_start reported ${startOutput}`);
+			assert.equal(usage.servedModel, FALLBACK);
+			assert.deepEqual([...usage.byModel()].map(([model, tokens]) => [model, tokens.input, tokens.output]), [[undefined, 200, 0], [FALLBACK, 100, 10]]);
+		}
+	}
+});
+
+test("a client-side retry charges refused output in any category, even one token", () => {
+	for (const output of [1, 5]) {
+		assert.equal(reply(clientRetry(["cyber", "cyber"], { output })).total.cost.total, RETRIED + 2 * (100 * 10 + output * 100));
+		assert.deepEqual(ledger(clientRetry(["cyber", "cyber"], { output })).calls.map(({ tokens }) => tokens.output), [output, output, 10]);
+	}
+});
+
+test("a refused request's placeholder output stays out of the ledger", () => {
+	assert.deepEqual(ledger(clientRetry(["cyber", "cyber"])).calls.map(({ model, tokens }) => [model, tokens.input, tokens.output]), [[undefined, 100, 0], [undefined, 100, 0], [FALLBACK, 100, 10]]);
+});
+
+test("only the notice of this conversation's own retry supplies a category", () => {
+	for (const extra of [{ scope: "local" }, { direction: "sticky" }, { direction: "revert" }]) {
+		assert.equal(reply(clientRetry(["cyber"], { notice: refusalNotice("bio", extra) })).total.cost.total, RETRIED, JSON.stringify(extra));
+	}
+	const olderCli = refusalNotice("bio", { scope: undefined });
+	assert.equal(reply(clientRetry(["cyber"], { notice: olderCli })).total.cost.total, RETRIED + 1000, "a missing scope means the session");
+	const named = [start(REQUESTED, report(100, 0)), refusalNotice("bio"), delta(report(100, 0), "refusal", { type: "refusal", category: null })];
+	assert.equal(reply(named).total.cost.total, 0, "the response's own details win");
+	const answered = [start(REQUESTED, report(100, 1)), refusalNotice("cyber"), TEXT, delta(report(100, 10))];
+	assert.equal(reply(answered).total.cost.total, 100 * 10 + 10 * 100, "an answer is always charged");
+});
+
+test("a retried refusal by a fallback model is priced by that model and by the last notice", () => {
+	// Recorded: the notice names the selected model, although the fallback model wrote this refusal.
+	const refused = (...notices) => [
+		start(FALLBACK, report(90, 1), "a"), ...notices,
+		delta(report(90, 0, { iterations: [attempt("message", REQUESTED, 100, 0), attempt("fallback_message", FALLBACK, 90, 0)] }), "refusal"), stop,
+		start("claude-sonnet-5-6", report(100, 1), "b"), TEXT, delta(report(100, 10)), stop,
+	];
+	const answer = 100 * 2 + 10 * 8;
+	assert.equal(reply(refused(refusalNotice("bio"))).total.cost.total, answer + 90 * 5);
+	assert.equal(reply(refused(refusalNotice("bio"), refusalNotice("cyber"))).total.cost.total, answer);
 });
 
 test("responses in a tool loop keep their own model, including a return to the requested one", () => {

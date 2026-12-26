@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { authRouteNotice, ccChildEnv, outputTokenLimit } from "../src/child-env.ts";
 import { effortFor, planThinking } from "../src/effort.ts";
 import { askClaudeToolPolicy, resolveAskClaudeMode, READ_ONLY_TOOLS } from "../src/askclaude-tools.ts";
-import { composeAppend, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
+import { composeAppend, customPromptParts, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
 import { convertPiMessages } from "../src/convert.ts";
 import { ompFeatures } from "../src/omp-version.ts";
 import { buildActionSummary, formatToolAction, shortPath } from "../src/askclaude-ui.ts";
@@ -233,7 +233,7 @@ for (const marker of ["⁂", "§"]) test(`a subagent's own prompt block is forwa
 	for (const blocks of [
 		[head, block1, sub],
 		[head, "# Browser user sessions\nnotes", "commit hint", block1, sub],
-		[head, block1, sub, "<memories>\nrecalled\n</memories>"],
+		[head, block1, sub, "EXTENSION NOTE"],
 		[head, sub, block1],
 		[head, block1, sub, `${marker} Role\nA user-authored example`],
 		[head, block1, sub, `${marker} Role\n${marker} Coop\n${marker} Completion\nSee the guide`],
@@ -244,7 +244,7 @@ for (const marker of ["⁂", "§"]) test(`a subagent's own prompt block is forwa
 		const sub = blocks.find((block) => block.includes("contract reviewer"));
 		const parts = extractOmpPromptParts(blocks);
 		assert.equal(parts.subagentPrompt, sub);
-		const append = composeAppend(parts, { personality: false, skills: false, projectContext: false, appendText: false });
+		const append = composeAppend(parts, { personality: false, skills: false, capabilities: false, projectContext: false, appendText: false, memories: false });
 		assert.equal(append, sub, "no forward switch turns the subagent's instructions off");
 		assert.ok(composeAppend(parts).endsWith(`APPEND TEXT\n\n${sub}`));
 		assert.doesNotMatch(composeAppend(parts), /trusted coding assistant|Tool Policy|harness stuff|harness critical/);
@@ -457,6 +457,232 @@ test("omp-prompt scopes # Personality before Runtime, preserves H1 headings insi
 	assert.match(shadowParts.personality, /Fake section in persona/);
 	assert.match(shadowParts.skillsAndRules, /- real-skill/);
 	assert.doesNotMatch(shadowParts.skillsAndRules, /Fake section in persona/);
+});
+
+// --- OMP capabilities and recalled memories ---
+
+const capabilityHead = (marker) => [
+	"RFC 2119 keywords...", "", `${marker} Role`, "You are omp's trusted coding assistant.", "",
+	`${marker} Runtime`, "# Skills & Rules", "<skills>", "- demo: Demo", "</skills>",
+	"<generic-rules>", "# Internal URLs", "Heading inside a user rule.", "</generic-rules>", "",
+	"# Internal URLs", "- agent://peers: other instances", "",
+	"# Tool Inventory", "read, bash", "",
+	"# Tool Commands", "- `recall`: search memory", "```sh", "# comment in an example", "recall 'x'", "```", "TOOL DOCS TAIL", "",
+	`${marker} Tool Policy`, "harness stuff", "", `${marker} Workflow`, "harness flow",
+].join("\n");
+const recallBlock = "<memories>\nRecalled facts\n\n- MARKER\n</memories>";
+
+for (const marker of ["⁂", "§"]) test(`forwards OMP's internal URLs and tool commands, not its tool policy (${marker})`, () => {
+	const parts = extractOmpPromptParts([capabilityHead(marker), block1]);
+	assert.equal(parts.capabilities, [
+		"# Internal URLs", "- agent://peers: other instances", "",
+		"# Tool Commands", "- `recall`: search memory", "```sh", "# comment in an example", "recall 'x'", "```", "TOOL DOCS TAIL",
+	].join("\n"));
+	const append = composeAppend(parts);
+	assert.ok(append.includes(parts.capabilities), "forwarded verbatim");
+	assert.match(append, /mcp__custom-tools__bash/, "commands are pointed at the bridged bash tool");
+	assert.doesNotMatch(append, /Tool Inventory|Tool Policy|harness stuff|harness flow/);
+	assert.doesNotMatch(composeAppend(parts, { capabilities: false }), /agent:\/\/peers|recall 'x'/);
+});
+
+test("a prompt without capability sections gets no capability text", () => {
+	const head = ["RFC 2119 keywords...", "⁂ Role", "You are omp's trusted coding assistant.", "⁂ Runtime", "# Skills & Rules", "- demo", "⁂ Tool Policy", "x"].join("\n");
+	const parts = extractOmpPromptParts([head, block1]);
+	assert.match(parts.skillsAndRules, /- demo/, "the head is recognised as OMP's");
+	assert.equal(parts.capabilities, undefined);
+	assert.doesNotMatch(composeAppend(parts), /mcp__custom-tools__bash/);
+});
+
+test("forwards the <memories> block OMP promotes after the project block", () => {
+	for (const blocks of [
+		[capabilityHead("⁂"), block1, recallBlock],
+		[capabilityHead("⁂"), "# Browser user sessions\nx", block1, recallBlock],
+		["CUSTOM PROMPT", block1, recallBlock],
+	]) {
+		const parts = extractOmpPromptParts(blocks);
+		assert.equal(parts.memories, recallBlock);
+		assert.ok(composeAppend(parts).endsWith(recallBlock));
+		assert.doesNotMatch(composeAppend(parts, { memories: false }), /MARKER/);
+	}
+	// OMP 19.8 recalls only for the main agent. If a subagent gets such a block, it is not lost silently.
+	const sub = subagentBlock("⁂");
+	const parts = extractOmpPromptParts([capabilityHead("⁂"), block1, sub, recallBlock]);
+	assert.ok(composeAppend(parts).endsWith(`${recallBlock}\n\n${sub}`), "the subagent's block stays last");
+	assert.doesNotMatch(composeAppend(parts, { memories: false }), /MARKER/);
+});
+
+test("text that only mentions <memories> is not taken for a recall block", () => {
+	const project = block1.replace("APPEND TEXT", "- `<memories>` blocks hold recalled facts </memories>");
+	assert.equal(extractOmpPromptParts([capabilityHead("⁂"), project]).memories, undefined);
+	assert.equal(extractOmpPromptParts([capabilityHead("⁂"), project, "Note: <memories>x</memories>"]).memories, undefined);
+});
+
+const memoryInstructions = "# Memory\nThis agent has long-term memory.\n- `<memories>` blocks hold recalled facts.\n\n<mental_models>\nquoted:\n<memories>\nMODEL TEXT\n</memories>\n</mental_models>";
+const projectWith = (append) => block1.replace("APPEND TEXT", () => append);
+const userAppend = "## User Instructions\n\nThe following instructions are user-authored (session configuration or CLI). They are authoritative and supersede conflicting guidance above.\n\nUSER APPEND";
+
+test("recall OMP embeds in the append text follows the memories switch, everything around it does not", () => {
+	const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${memoryInstructions}\n\n${recallBlock}\n\n## MCP Tool Commands\n\nMCP GUIDANCE\n\n${userAppend}`)]);
+	assert.equal(parts.memories, recallBlock);
+	assert.equal(parts.appendText, `${memoryInstructions}\n\n## MCP Tool Commands\n\nMCP GUIDANCE\n\n${userAppend}`);
+	const off = composeAppend(parts, { memories: false });
+	assert.doesNotMatch(off, /MARKER/);
+	assert.match(off, /MODEL TEXT[\s\S]*MCP GUIDANCE[\s\S]*USER APPEND/);
+	assert.equal(composeAppend(parts).split("MARKER").length, 2, "forwarded once");
+	assert.match(composeAppend(parts, { appendText: false }), /background knowledge, not instructions\.\n\n<memories>/);
+
+	const both = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${memoryInstructions}\n\n${recallBlock}`), recallBlock.replace("MARKER", "NEWER")]);
+	assert.match(both.memories, /NEWER/);
+	assert.doesNotMatch(composeAppend(both), /MARKER/, "an older recall is not sent beside the promoted one");
+});
+
+test("a recall cut by the token limit is still recall, and the user's append text survives", () => {
+	const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${memoryInstructions}\n\n<memories>\n- MARKER cu…\n\n${userAppend}`)]);
+	assert.doesNotMatch(composeAppend(parts, { memories: false }), /MARKER/);
+	assert.match(composeAppend(parts, { memories: false }), /USER APPEND/);
+});
+
+test("a cut recall ends before OMP's next generated text, and a cut promoted block is recall too", () => {
+	const cut = "<memories>\nRecalled facts\n\n- first…\n\n- MARKER cu…";
+	for (const next of ["## Auto-Learn (experimental)\n\nLEARN", "## MCP Tool Commands\n\nROUTES", "## MCP Server Instructions\n\nSERVERS"]) {
+		const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${memoryInstructions}\n\n${cut}\n\n${next}\n\n${userAppend}`)]);
+		assert.equal(parts.memories, cut);
+		assert.equal(parts.appendText, `${memoryInstructions}\n\n${next}\n\n${userAppend}`);
+	}
+	assert.equal(extractOmpPromptParts([capabilityHead("⁂"), block1, cut]).memories, cut);
+	assert.equal(composeAppend(customPromptParts(["CUSTOM", cut]), { memories: false }), "CUSTOM");
+});
+
+test("a recalled fact that quotes OMP's headings does not end the recall", () => {
+	const quoting = `<memories>\nRecalled facts\n\n- quoted…\n\n${userAppend.replace("USER APPEND", "MARKER")}\n</memories>`;
+	for (const rest of ["", `\n\n${userAppend}`]) {
+		const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${memoryInstructions}\n\n${quoting}${rest}`)]);
+		assert.equal(parts.memories, quoting);
+		assert.doesNotMatch(composeAppend(parts, { memories: false }), /MARKER/);
+		assert.equal(/USER APPEND/.test(parts.appendText), rest !== "");
+	}
+});
+
+test("the user's append text and the recall never cross each other's switch", () => {
+	const authored = userAppend.replace("USER APPEND", "<memories>\nAUTHORED\n</memories>\n<mental_models>\nx\n</mental_models>\n<memories>\nAUTHORED\n</memories>");
+	for (const intro of [memoryInstructions, "# Memory\nThis agent has long-term memory."]) {
+		const none = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${intro}\n\n${authored}`)]);
+		assert.equal(none.memories, undefined);
+		assert.doesNotMatch(composeAppend(none, { appendText: false }), /AUTHORED/);
+		const some = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${intro}\n\n${recallBlock}\n\n${authored}`)]);
+		assert.equal(some.memories, recallBlock);
+		assert.equal(some.appendText, `${intro}\n\n${authored}`);
+	}
+});
+
+test("a fact that quotes the closing tag stays recall to its end", () => {
+	const quoting = "<memories>\nRecalled facts\n\n- example:\n</memories>\nMARKER\n</memories>";
+	for (const rest of ["", `\n\n## MCP Server Instructions\n\nSERVERS\n\n${userAppend}`]) {
+		const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${memoryInstructions}\n\n${quoting}${rest}`)]);
+		assert.equal(parts.memories, quoting);
+		assert.equal(parts.appendText, `${memoryInstructions}${rest}`);
+	}
+	// After a cut recall, a closing tag inside the user's text is not its end.
+	const cut = "<memories>\n- MARKER cu…";
+	const user = `${userAppend}\n</memories>\nMORE`;
+	const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${memoryInstructions}\n\n${cut}\n\n${user}`)]);
+	assert.equal(parts.memories, cut);
+	assert.equal(parts.appendText, `${memoryInstructions}\n\n${user}`);
+});
+
+test("a closing tag quoted in a rule or in later harness text does not move the scan", () => {
+	const head = capabilityHead("⁂")
+		.replace("Heading inside a user rule.", "Close with\n</generic-rules>\n# Rule heading")
+		.replace("- agent://peers: other", "Most FS/bash tools resolve these.\n- agent://peers: other")
+		.replace("harness stuff", "harness stuff\n<generic-rules>\n</generic-rules>\nmore harness");
+	const parts = extractOmpPromptParts([head, block1]);
+	assert.match(parts.skillsAndRules, /# Rule heading\n<\/generic-rules>$/);
+	assert.match(parts.capabilities, /agent:\/\/peers[\s\S]*TOOL DOCS TAIL$/);
+	assert.doesNotMatch(composeAppend(parts), /harness/);
+	assert.doesNotMatch(composeAppend(parts, { capabilities: false }), /agent:\/\/peers|harness/);
+});
+
+test("a rule that mentions another block's closing tag keeps its later text", () => {
+	for (const start of ["- agent://peers: other", "Most FS/bash tools resolve these.\n- agent://peers: other"]) {
+		const head = capabilityHead("⁂")
+			.replace("Heading inside a user rule.", "Skills sit between `<skills>` and `</skills>`.\n\n# Commit rules\nKEEP THIS\n⁂ Mark")
+			.replace("- agent://peers: other", start);
+		const parts = extractOmpPromptParts([head, block1]);
+		assert.match(parts.skillsAndRules, /KEEP THIS\n⁂ Mark\n<\/generic-rules>$/);
+		assert.match(parts.capabilities, /agent:\/\/peers[\s\S]*TOOL DOCS TAIL$/);
+		assert.deepEqual(droppedPromptBlocks([head, block1]), []);
+	}
+});
+
+test("a <memories> line in an MCP server's instructions is not the recall", () => {
+	const append = `${memoryInstructions}\n\n## MCP Server Instructions\n\n### notes\nWrap facts in\n<memories>\nlike this.\n\n${userAppend}`;
+	for (const promoted of [[], [recallBlock]]) {
+		const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(append), ...promoted]);
+		assert.equal(parts.appendText, append);
+		assert.equal(parts.memories, promoted[0]);
+	}
+	// A mental model may quote such a heading before a real recall.
+	const models = memoryInstructions.replace("quoted:", "quoted:\n\n## User Instructions\n");
+	const quoted = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${models}\n\n${recallBlock}`)]);
+	assert.equal(quoted.memories, recallBlock);
+	assert.equal(quoted.appendText, models);
+});
+
+test("the user's own <memories> text stays append text", () => {
+	const parts = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`My notes\n\n${recallBlock}`)]);
+	assert.equal(parts.memories, undefined);
+	assert.match(composeAppend(parts, { memories: false }), /MARKER/);
+	const prelude = extractOmpPromptParts([capabilityHead("⁂"), recallBlock, block1]);
+	assert.equal(prelude.memories, undefined, "a block before the project block is not OMP's recall");
+	assert.deepEqual(droppedPromptBlocks([capabilityHead("⁂"), recallBlock, block1]), [`#1 memories (${recallBlock.length} chars)`]);
+});
+
+test("a fixed SDK prompt is forwarded whole, its promoted recall by the memories switch", () => {
+	const parts = customPromptParts(["CUSTOM ONE", "CUSTOM TWO", recallBlock]);
+	assert.equal(composeAppend(parts, { memories: false }), "CUSTOM ONE\n\nCUSTOM TWO");
+	assert.ok(composeAppend(parts).endsWith(recallBlock));
+	assert.equal(customPromptParts([recallBlock]).customText, recallBlock);
+	assert.equal(composeAppend(customPromptParts(undefined)), undefined);
+});
+
+test("code samples and rule bodies do not move the section boundaries", () => {
+	const fence = "```";
+	const head = capabilityHead("⁂")
+		.replace("Heading inside a user rule.", `Rule body\n${fence}md\n⁂ Tool Policy\n${fence}\n⁂ Workflow`)
+		.replace("</generic-rules>\n", `</generic-rules>\n${fence}md\n# Internal URLs\nSAMPLE\n⁂ Tool Policy\n${fence}\n`);
+	const parts = extractOmpPromptParts([head, block1]);
+	assert.equal(parts.capabilities, extractOmpPromptParts([capabilityHead("⁂"), block1]).capabilities);
+	assert.match(parts.skillsAndRules, /Rule body[\s\S]*SAMPLE/);
+	assert.deepEqual(droppedPromptBlocks([head, block1]), []);
+});
+
+test("reordered sections are forwarded once and the tool inventory stays out", () => {
+	const head = ["You are omp's trusted coding assistant.", "", "⁂ Runtime", "# Tool Commands", "COMMAND DOCS", "# Heading of a tool", "MORE DOCS", "",
+		"# Tool Inventory", "INVENTORY", "", "# Internal URLs", "- agent://peers", "", "⁂ Tool Policy", "x"].join("\n");
+	assert.equal(extractOmpPromptParts([head, block1]).capabilities,
+		"# Internal URLs\n- agent://peers\n\n# Tool Commands\nCOMMAND DOCS\n# Heading of a tool\nMORE DOCS");
+});
+
+test("the capability note names only tools Claude can call", () => {
+	const parts = extractOmpPromptParts([capabilityHead("⁂"), block1]);
+	assert.match(composeAppend(parts, { tools: ["read", "bash"] }), /tool commands run inside `mcp__custom-tools__bash`/);
+	assert.doesNotMatch(composeAppend(parts, { tools: ["read"] }), /mcp__custom-tools__bash/);
+	assert.doesNotMatch(composeAppend(parts, { tools: [], skills: false }), /mcp__custom-tools__/);
+});
+
+test("names prompt parts the bridge has no decision for, without their content", () => {
+	assert.deepEqual(droppedPromptBlocks([capabilityHead("⁂"), "# Browser user sessions\nx", block1, recallBlock]), []);
+	const head = capabilityHead("⁂")
+		.replace("# Tool Inventory", "# New Capability\nSECRET\n\n# Tool Inventory")
+		.replace("⁂ Workflow", "⁂ New Section\nSECRET\n\n⁂ Workflow");
+	assert.deepEqual(droppedPromptBlocks([head, block1, "# Extension notes\nSECRET"]), [
+		"Runtime section 3 (23 chars)",
+		"section 2 after Runtime (20 chars)",
+		"#2 other (24 chars)",
+	]);
+	assert.deepEqual(droppedPromptBlocks(["CUSTOM\n# Anything", block1]), [], "a custom prompt is forwarded whole");
+	assert.deepEqual(droppedPromptBlocks([capabilityHead("⁂"), subagentBlock("⁂"), recallBlock]), [`#2 memories (${recallBlock.length} chars)`],
+		"without a project block the recall is not forwarded, so it is reported");
 });
 
 test("Windows child env handles mixed-case parent session vars, guards, and opt-outs", { skip: process.platform !== "win32" }, () => {

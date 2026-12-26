@@ -20,10 +20,14 @@ export interface ForwardSettings {
 	personality?: boolean;
 	/** Skills, always-apply rules and domain rules. */
 	skills?: boolean;
+	/** What OMP offers: internal URLs and the tools it runs as `bash` commands. */
+	capabilities?: boolean;
 	/** <project-context>: workstation, AGENTS.md / context files, workspace tree. */
 	projectContext?: boolean;
 	/** APPEND_SYSTEM.md / --append-system-prompt text. */
 	appendText?: boolean;
+	/** The <memories> block OMP's memory backend recalled for the session. */
+	memories?: boolean;
 }
 
 export interface Config {
@@ -36,7 +40,7 @@ export interface Config {
 		defaultModel?: string;
 		defaultIsolated?: boolean;
 		allowFullMode?: boolean;
-		/** What of OMP's prompt reaches a delegated Claude. Personality is off by default; skills are never forwarded. */
+		/** What of OMP's prompt reaches a delegated Claude. Personality is off by default; skills, capabilities and memories are never forwarded. */
 		forward?: ForwardSettings;
 	};
 	provider?: {
@@ -87,7 +91,7 @@ const BILLING_MODES = new Set(["subscription", "apiKey", "inherit"]);
 const CACHE_TTLS = new Set(["5m", "1h", "default"]);
 const WINDOW_MODES = new Set(["auto", "1m", "200k"]);
 const ASK_MODES = new Set(["read", "none", "full"]);
-const FORWARD_KEYS = ["personality", "skills", "projectContext", "appendText"] as const;
+const FORWARD_KEYS = ["personality", "skills", "capabilities", "projectContext", "appendText", "memories"] as const;
 
 function isSection(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -230,7 +234,7 @@ function narrowOnly(global: Config["askClaude"], project: Config["askClaude"]): 
 	if (global?.forward || forward) {
 		merged.forward = { ...global?.forward };
 		for (const key of FORWARD_KEYS) {
-			// Forwarding is default-on except personality (and skills, which AskClaude never forwards); a project can only turn it off.
+			// Forwarding is default-on except personality (and skills, capabilities and memories, which AskClaude never forwards); a project can only turn it off.
 			if (forward?.[key] === false) merged.forward[key] = false;
 		}
 	}

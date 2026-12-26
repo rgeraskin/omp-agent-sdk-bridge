@@ -748,7 +748,7 @@ console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr"
 		`custom fixture prompt\n\n<project-context>\nfixture\n</project-context>\n\n${subagent}`);
 	const started = queries.length;
 	const reply = await registered.streamSimple(model, {
-		...context, systemPrompt: [...systemPrompt, "<memories>\nPRIVATE FACT\n</memories>"],
+		...context, systemPrompt: [...systemPrompt, "PRIVATE SECOND LINE", "# Browser user sessions\nleft out on purpose"],
 		messages: [...context.messages, call, toolResult("toolu_dropped", "dropped blocks result")],
 	}, options).result();
 	assert.equal(reply.content[0]?.text, "dropped blocks reply");
@@ -756,7 +756,7 @@ console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr"
 	const lines = readFileSync(debugPath, "utf8").slice(logged).split("\n").filter((line) => line.includes("blocks not forwarded"));
 	assert.equal(lines.length, 2);
 	assert.match(lines[0], /not forwarded: #3 other \(22 chars\)$/);
-	assert.match(lines[1], /not forwarded: #3 other \(22 chars\); #4 memories \(35 chars\)$/);
+	assert.match(lines[1], /not forwarded: #3 other \(22 chars\); #4 other \(19 chars\)$/);
 	assert.doesNotMatch(readFileSync(debugPath, "utf8").slice(logged), /PRIVATE/);
 }
 console.log("ok   a subagent block reaches the SDK; ignored blocks are logged on fresh and continued turns, without their text");
@@ -1688,7 +1688,7 @@ console.log("ok   first provider hooks report the requested model without borrow
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const original = readFileSync(configPath, "utf8");
 	const config = JSON.parse(original);
-	config.provider = { ...config.provider, forward: { projectContext: false, appendText: false } };
+	config.provider = { ...config.provider, forward: { capabilities: false, projectContext: false, appendText: false } };
 	try {
 		writeFileSync(configPath, JSON.stringify(config));
 		const provider = providerFor(await bind());
@@ -1710,6 +1710,81 @@ console.log("ok   first provider hooks report the requested model without borrow
 	}
 }
 console.log("ok   disabled project and append text do not become harness sections or a persona style");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const withForward = async (forward) => {
+		const config = JSON.parse(original);
+		config.provider = { ...config.provider, forward };
+		writeFileSync(configPath, JSON.stringify(config));
+		return bind();
+	};
+	const recall = "<memories>\nRecalled facts\n\n- RECALL FIXTURE\n</memories>";
+	const head = (docs) => `You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Internal URLs\n- agent://peers\n\n# Tool Commands\n${docs}\n\n⁂ Tool Policy\nharness`;
+	const project = "<project-context>PROJECT FIXTURE</project-context>\n\n<critical>\n- x\n</critical>\n\n" +
+		`# Memory\nThis agent has long-term memory.\n\n${recall}`;
+	try {
+		// Capabilities are on by default and don't bring disabled project text along.
+		const enabled = providerFor(await withForward({ projectContext: false, appendText: false }));
+		await run([success("ok")], { ...context, systemPrompt: [head("DOCS"), project] }, { sessionId: "capabilities-on", cwd: agentDir }, enabled);
+		let append = queries.at(-1).options.systemPrompt.append;
+		assert.match(append, /agent:\/\/peers[\s\S]*DOCS[\s\S]*RECALL FIXTURE/);
+		assert.doesNotMatch(append, /PROJECT FIXTURE|harness|__bash/, "no disabled text, and no pointer to a tool the turn lacks");
+
+		const quiet = await withForward({ capabilities: false, memories: false });
+		await run([success("ok")], { ...context, systemPrompt: [head("DOCS"), project] }, { sessionId: "recall-off", cwd: agentDir }, providerFor(quiet));
+		append = queries.at(-1).options.systemPrompt.append;
+		assert.match(append, /PROJECT FIXTURE/);
+		assert.doesNotMatch(append, /RECALL FIXTURE|DOCS/);
+
+		// A fixed SDK prompt has no project block; OMP still promotes the recall after it.
+		const fixed = ["FIXED SDK PROMPT", recall];
+		const host = await hostBinding(quiet, SessionManager.create(agentDir, join(agentDir, "journal-fixed-prompt")));
+		host.runner.initialize({}, { getSystemPrompt: () => fixed });
+		try {
+			await run([success("ok")], { ...context, systemPrompt: fixed }, host.options, providerFor(quiet));
+			assert.equal(queries.at(-1).options.systemPrompt.append, "FIXED SDK PROMPT");
+		} finally {
+			await host.runner.emit({ type: "session_shutdown" });
+		}
+
+		// An unsaved conversation has no transcript to resume: a change Claude is never sent must not end it.
+		const unsaved = await withForward({ capabilities: false });
+		const provider = providerFor(unsaved);
+		const { runner, options } = await hostBinding(unsaved, SessionManager.inMemory(agentDir));
+		try {
+			messages = async function* (closed, input) {
+				yield success("first answer");
+				await input.next();
+				yield success("second answer");
+				await closed;
+			};
+			const first = await provider.streamSimple(model, { ...context, systemPrompt: [head("DOCS"), project] }, options).result();
+			assert.equal(first.content[0]?.text, "first answer", first.errorMessage);
+			const count = queries.length;
+			const second = await provider.streamSimple(model, { ...context, systemPrompt: [head("NEW DOCS"), project],
+				messages: [...context.messages, first, { role: "user", content: "follow-up", timestamp: 3 }] }, options).result();
+			assert.equal(second.content[0]?.text, "second answer", second.errorMessage);
+			assert.equal(queries.length, count, "the follow-up reuses the idle query");
+		} finally {
+			await runner.emit({ type: "session_shutdown" });
+		}
+
+		const delegation = { ...askContext, getSystemPrompt: () => [head("DOCS"), project, recall],
+			sessionManager: { ...askContext.sessionManager, getBranch: () => [] } };
+		await startBinding(parent, delegation);
+		messages = [success("delegated")];
+		const answer = await ask.execute("recall", { prompt: "test", isolated: true }, undefined, undefined, delegation);
+		assert.equal(answer.content[0].text, "delegated");
+		append = queries.at(-1).options.systemPrompt.append;
+		assert.match(append, /PROJECT FIXTURE/);
+		assert.doesNotMatch(append, /RECALL FIXTURE|DOCS|agent:\/\/peers/);
+	} finally {
+		writeFileSync(configPath, original);
+		await startBinding(parent, askContext);
+	}
+}
+console.log("ok   recall and capabilities obey their switches in every prompt shape, and AskClaude gets neither");
 {
 	const literal = "/fixture @notes.txt";
 	messages = [success("literal input")];

@@ -33,7 +33,7 @@ import { extractAllToolResults as _extractAllToolResults, type McpResult } from 
 import { QueryContext, type RequestTraceHooks } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
-import { composeAppend, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
+import { composeAppend, customPromptParts, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
 import { authRouteNotice, ccChildEnv, checkBillingRoute, getEnvValue, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
 import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
@@ -2596,15 +2596,15 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		active.sessionKey === parentSessionId && (active.aborted || active.extraUsageBlocked));
 	// OMP sends no cwd with a side request; it belongs to the main conversation's directory.
 	const cwd = options?.cwd ?? parentMirror?.cwd ?? process.cwd();
-	const promptParts = hasAgentPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
+	const promptParts = hasAgentPrompt ? extractOmpPromptParts(requestPrompt) : customPromptParts(requestPrompt);
 	// Logged here, not with the fresh query: a continuation can bring new blocks too.
 	const droppedBlocks = DEBUG && hasAgentPrompt ? droppedPromptBlocks(requestPrompt) : [];
 	if (droppedBlocks.length) debug(`provider: OMP prompt blocks not forwarded: ${droppedBlocks.join("; ")}`);
-	const forward = forwardSettings(providerSettings.forward);
+	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
+	const forward = { ...forwardSettings(providerSettings.forward), tools: mcpTools.map((tool) => tool.name) };
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
 		!providerSettings.claudeOutputStyle && providerSettings.personaAs !== "append");
 	const projectedAppend = composeAppend(promptParts, usesOutputStyle ? { ...forward, personality: false } : forward);
-	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
 	const planFingerprint = callFingerprint(
 		[projectedAppend, usesOutputStyle ? promptParts.personality : undefined],
 		mcpTools,
@@ -2700,7 +2700,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
-			model.id, cwd, choice === "none", thinking.disabled, thinking.display, promptParts, context.tools, providerSettings,
+			model.id, cwd, choice === "none", thinking.disabled, thinking.display, planFingerprint.system, context.tools, providerSettings,
 		])).digest("hex") : undefined;
 	if (memoryKey) {
 		const start = trailingPromptStart(context.messages);
@@ -3334,6 +3334,8 @@ async function promptAndWait(
 	// A calling subagent's own role and completion rules are not the delegated Claude's.
 	const append = composeAppend({ ...extractOmpPromptParts(options.systemPrompt), subagentPrompt: undefined }, {
 		personality: false, ...options.forward, skills: false,
+		// Its Claude works with Claude Code's own tools, not OMP's, and gets no recalled memories it was not given.
+		capabilities: false, memories: false,
 	});
 	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
@@ -3497,7 +3499,7 @@ async function promptAndWait(
 
 
 function forwardSettings(forward: ForwardSettings | undefined): ForwardSettings {
-	return { personality: true, skills: true, projectContext: true, appendText: true, ...forward };
+	return { personality: true, skills: true, capabilities: true, projectContext: true, appendText: true, memories: true, ...forward };
 }
 
 // --- Extension registration ---

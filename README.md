@@ -97,7 +97,7 @@ Changing just the effort level takes effect on the running Claude query before t
 
 ## What reaches Claude
 
-Claude Code's own `claude_code` system prompt stays the agent framework. Appended to it, verbatim, are the parts of OMP's prompt that are *yours*, and the ones that say what OMP offers:
+Claude Code's own `claude_code` system prompt stays the agent framework. Appended to it, verbatim, are the parts of OMP's prompt that are *yours*, the ones that say what OMP offers, and for a subagent the instructions it was started with:
 
 | From OMP | Forwarded | Setting |
 | --- | --- | --- |
@@ -107,6 +107,7 @@ Claude Code's own `claude_code` system prompt stays the agent framework. Appende
 | `<project-context>`: workstation, AGENTS.md / context files, workspace tree | yes | `provider.forward.projectContext` |
 | `APPEND_SYSTEM.md` / `--append-system-prompt` | yes | `provider.forward.appendText` |
 | `<memories>`: what OMP's memory backend recalled for the session. Its mental models and instructions are append text; model instructions right after a recall can count as part of it | yes | `provider.forward.memories` |
+| A subagent's own prompt: agent definition, shared `context`, how to work with peers and return the result | yes, last | always on |
 | OMP's harness instructions (role, tool policy, workflow) | no: Claude Code's preset covers this, and two frameworks in one prompt compete | — |
 
 **Your OMP persona is the voice, not Claude Code's CLI tone.** Claude Code's prompt contains a tone section written for a terminal ("be concise", CLI formatting). Output styles are Claude Code's own feature for replacing exactly that section. The bridge writes OMP's personality block into a small plugin it owns (`~/.omp/agent/claude-bridge/persona-plugin/`) and selects it as the output style, with `keep-coding-instructions: true` so Claude keeps its coding guidance. `PERSONALITY.md` stays the single source: edit it and the next session picks it up. Nothing is written into your `~/.claude`.
@@ -170,7 +171,7 @@ Available whenever the active provider is **not** claude-bridge. Ask your curren
 
 `read` and `none` use an allowlist with permission prompts off, so Claude Code tools added in the future (or Windows-only ones like PowerShell) can't slip in. Lock out `full` with `askClaude.allowFullMode: false`; the tool then also registers with OMP's read-only approval tier, rejects explicit full-mode calls, and normalizes conflicting full-mode defaults to `read`.
 
-AskClaude does not forward OMP's Skills & Rules section or resolve `skill://` and `rule://` URLs: OMP does not expose a session-scoped instruction catalog to the tool. This applies to both shared and isolated delegation. Regular bridge provider turns still use OMP's own tools for those reads.
+AskClaude does not forward OMP's Skills & Rules section or resolve `skill://` and `rule://` URLs: OMP does not expose a session-scoped instruction catalog to the tool. Called from a subagent, it does not forward that subagent's own prompt either. This applies to both shared and isolated delegation. Regular bridge provider turns still use OMP's own tools for those reads.
 
 ## Configuration
 

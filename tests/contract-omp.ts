@@ -6,6 +6,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import subagentTemplate from "@oh-my-pi/pi-coding-agent/prompts/system/subagent-system-prompt" with { type: "text" };
 import { ccChildEnv } from "../src/child-env.ts";
 
 const agentDir = process.env.OCB_CONTRACT_DIR;
@@ -23,7 +24,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 try {
 	const { buildSystemPrompt } = await import("@oh-my-pi/pi-coding-agent/system-prompt");
-	const { composeAppend, extractOmpPromptParts, isAgentPrompt, unknownPromptParts } = await import("../src/omp-prompt.ts");
+	const { composeAppend, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } = await import("../src/omp-prompt.ts");
 
 	const { systemPrompt } = await buildSystemPrompt({
 		cwd: agentDir,
@@ -52,13 +53,14 @@ try {
 	check("OMP's internal URLs are forwarded", append.includes("# Internal URLs") && append.includes("agent://"),
 		JSON.stringify(parts.capabilities?.slice(0, 200)));
 	// A new OMP section must be forwarded or listed as left out on purpose, not lost silently.
-	const unknown = unknownPromptParts(systemPrompt);
+	const unknown = droppedPromptBlocks(systemPrompt);
 	check("every OMP prompt section has a forwarding decision", unknown.length === 0, JSON.stringify(unknown));
 
 	// The paths a session really takes: mounted commands, and the recall a rebuilt prompt embeds in the memory instructions.
 	const recall = "<memories>\nRecalled facts\n\n- CONTRACT RECALL\n</memories>";
 	const ompSource = (path: string) => readFileSync(new URL(path, import.meta.resolve("@oh-my-pi/pi-coding-agent/system-prompt")), "utf8");
 	const { composeAppendPrompt } = await import("@oh-my-pi/pi-coding-agent/system-prompt");
+	const rebuilt: [string, string[]][] = [];
 	for (const [name, instructions] of [["Hindsight", ompSource("./prompts/system/hindsight-instructions.md")], ["Mnemopi", ompSource("./prompts/system/mnemopi-instructions.md")]]) {
 		const built = await buildSystemPrompt({
 			cwd: agentDir, toolNames: ["read", "bash"], contextFiles: [], skills: [],
@@ -66,6 +68,7 @@ try {
 			alwaysApplyRules: [{ name: "r", path: join(agentDir, "r.md"), content: "```md\n\u2042 Tool Policy\n# Internal URLs\n```" }],
 			appendSystemPrompt: composeAppendPrompt([`${instructions.trim()}\n\n${recall}`, "## MCP Tool Commands\n\nCONTRACT GENERATED TEXT"], "CONTRACT USER APPEND"),
 		} as any);
+		rebuilt.push([name, built.systemPrompt]);
 		const found = extractOmpPromptParts(built.systemPrompt);
 		check(`mounted tool commands are forwarded (${name})`, !!found.capabilities?.includes("CONTRACT COMMAND DOCS") && !!found.capabilities.includes("agent://"),
 			JSON.stringify(found.capabilities?.slice(-200)));
@@ -84,8 +87,37 @@ try {
 	const slottedOff = composeAppend(slottedParts, { capabilities: false }) ?? "";
 	check("later harness text cannot widen the rules section", slottedOff.includes("CONTRACT RULE") && !slottedOff.includes("agent://") && !slottedOff.includes("Tool Policy"),
 		JSON.stringify(slottedParts.skillsAndRules?.slice(-200)));
-	const slottedUnknown = unknownPromptParts(slotted.systemPrompt);
+	const slottedUnknown = droppedPromptBlocks(slotted.systemPrompt);
 	check("unknown sections are reported without their text", slottedUnknown.length === 1 && !slottedUnknown[0].includes("PRIVATE"), JSON.stringify(slottedUnknown));
+
+	// OMP's task tool renders this template and adds it after the default blocks (task/executor.ts).
+	// Not a static import: pi-utils reads PI_CODING_AGENT_DIR while loading, and it is set above.
+	const { prompt } = await import("@oh-my-pi/pi-utils");
+	const subagentPrompt = prompt.render(subagentTemplate, {
+		agent: "CONTRACT AGENT DEFINITION", context: "CONTRACT SHARED CONTEXT", cwd: agentDir,
+		ircPeers: [], ircParkedCount: 0, ircOmittedCount: 0, ircSelfId: "ContractAgent", workPoolYieldItems: [],
+	});
+	const subagentAppend = composeAppend(extractOmpPromptParts([...systemPrompt, subagentPrompt])) ?? "";
+	check("a subagent's agent definition and shared context are forwarded",
+		subagentAppend.includes("CONTRACT AGENT DEFINITION") && subagentAppend.includes("CONTRACT SHARED CONTEXT"),
+		JSON.stringify(subagentPrompt.slice(0, 200)));
+	check("a subagent gets the main agent's append plus its own block, nothing else",
+		subagentAppend === `${append}\n\n${subagentPrompt}`);
+	check("every block of OMP's main and subagent prompts is used",
+		droppedPromptBlocks([...systemPrompt, subagentPrompt]).length === 0,
+		JSON.stringify(droppedPromptBlocks([...systemPrompt, subagentPrompt])));
+	// OMP doesn't recall for a subagent; its memory instructions carry what the parent recalled.
+	for (const [name, blocks] of rebuilt) {
+		const found = extractOmpPromptParts([...blocks, subagentPrompt]);
+		check(`a subagent gets its parent's ${name} recall before its own block`,
+			!!composeAppend(found)?.endsWith(`${recall}\n\n${subagentPrompt}`), JSON.stringify(composeAppend(found)?.slice(-300)));
+		const off = composeAppend(found, { memories: false }) ?? "";
+		check(`a subagent's ${name} recall obeys the memories switch`, !off.includes("CONTRACT RECALL") && off.endsWith(subagentPrompt));
+	}
+	// Blocks left out on purpose are not reported as lost.
+	const guidance = ["./prompts/system/browser-user-session.md", "./prompts/tools/commit-guidance.md", "./prompts/tools/dsm-guidance.md"].map(ompSource);
+	const guided = droppedPromptBlocks([systemPrompt[0], ...guidance, ...systemPrompt.slice(1), subagentPrompt]);
+	check("OMP's usage notes for eval are left out without a report", guided.length === 0, JSON.stringify(guided));
 
 	// Config: provider settings are global-only; a project can only narrow AskClaude.
 	const { loadConfig } = await import("../src/config.ts");

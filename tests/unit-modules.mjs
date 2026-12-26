@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { authRouteNotice, ccChildEnv, outputTokenLimit } from "../src/child-env.ts";
 import { effortFor, planThinking } from "../src/effort.ts";
 import { askClaudeToolPolicy, resolveAskClaudeMode, READ_ONLY_TOOLS } from "../src/askclaude-tools.ts";
-import { composeAppend, customPromptParts, extractOmpPromptParts, isAgentPrompt, unknownPromptParts } from "../src/omp-prompt.ts";
+import { composeAppend, customPromptParts, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
 import { convertPiMessages } from "../src/convert.ts";
 import { ompFeatures } from "../src/omp-version.ts";
 import { buildActionSummary, formatToolAction, shortPath } from "../src/askclaude-ui.ts";
@@ -221,6 +221,106 @@ test("projection switches and agent-prompt detection", () => {
 	assert.ok(!isAgentPrompt(["You are a summarizer."]));
 });
 
+const subagentBlock = (marker) => [
+	`${marker} Role`, "You are the contract reviewer.", "", `${marker} Context`, "SHARED CONTEXT: stay read-only.", "",
+	`${marker} Coop`, "You are operating on a piece of work assigned to you by the main agent.", "",
+	`${marker} Completion`, "Execute; your final message is your result.",
+].join("\n");
+
+for (const marker of ["⁂", "§"]) test(`a subagent's own prompt block is forwarded verbatim and last, at any index (${marker})`, () => {
+	const head = promptBlock(marker);
+	const sub = subagentBlock(marker);
+	for (const blocks of [
+		[head, block1, sub],
+		[head, "# Browser user sessions\nnotes", "commit hint", block1, sub],
+		[head, block1, sub, "EXTENSION NOTE"],
+		[head, sub, block1],
+		[head, block1, sub, `${marker} Role\nA user-authored example`],
+		[head, block1, sub, `${marker} Role\n${marker} Coop\n${marker} Completion\nSee the guide`],
+		[head, block1, sub, `${marker} Role\n\n${marker} Coop\n\n${marker} Completion\nSee the guide`],
+		[head, block1, sub, `${marker} Role\n\n${marker} Coop\nnotes\n\n${marker} Completion\n`],
+		[head, block1, sub.replaceAll("\n", "\r\n")],
+	]) {
+		const sub = blocks.find((block) => block.includes("contract reviewer"));
+		const parts = extractOmpPromptParts(blocks);
+		assert.equal(parts.subagentPrompt, sub);
+		const append = composeAppend(parts, { personality: false, skills: false, capabilities: false, projectContext: false, appendText: false, memories: false });
+		assert.equal(append, sub, "no forward switch turns the subagent's instructions off");
+		assert.ok(composeAppend(parts).endsWith(`APPEND TEXT\n\n${sub}`));
+		assert.doesNotMatch(composeAppend(parts), /trusted coding assistant|Tool Policy|harness stuff|harness critical/);
+	}
+});
+
+for (const marker of ["⁂", "§"]) test(`a subagent prompt without a project block is still projected (${marker})`, () => {
+	const sub = subagentBlock(marker);
+	const blocks = [promptBlock(marker), sub, "EXTENSION NOTE"];
+	assert.ok(isAgentPrompt(blocks));
+	const append = composeAppend(extractOmpPromptParts(blocks));
+	assert.match(append, /- demo: Demo/);
+	assert.ok(append.endsWith(`\n\n${sub}`));
+	assert.doesNotMatch(append, /trusted coding assistant|Tool Policy|harness stuff|EXTENSION NOTE/);
+	assert.deepEqual(droppedPromptBlocks(blocks), ["#2 other (14 chars)"]);
+});
+
+test("without a project block, only OMP's harness followed by a complete subagent block is an agent prompt", () => {
+	const sub = subagentBlock("⁂");
+	for (const prompt of [
+		undefined, [], "You are a summarizer.", sub, [sub], [block0], [block0, "EXTENSION NOTE"],
+		[block0, "⁂ Role\nquoted by the user"],
+		["custom system prompt", sub, "Do not edit files"],
+	]) assert.ok(!isAgentPrompt(prompt));
+});
+
+test("a subagent whose agent definition is empty still gets the rest of its block", () => {
+	const sub = subagentBlock("⁂").replace("You are the contract reviewer.\n\n⁂ Context\nSHARED CONTEXT: stay read-only.\n", "");
+	assert.match(sub, /^⁂ Role\n\n⁂ Coop\n/);
+	assert.equal(extractOmpPromptParts([block0, block1, sub]).subagentPrompt, sub);
+});
+
+test("section headings quoted inside a subagent's block do not hide it", () => {
+	for (const eol of ["\n", "\r\n"]) for (const quote of [
+		"⁂ Coop\n\n⁂ Completion\n", "⁂ Coop\n⁂ Completion\n", "⁂ Coop\n", "⁂ Completion\n", "⁂ Completion\n\n⁂ Coop\n",
+		"```\n⁂ Role\n\n⁂ Coop\n\n⁂ Completion\n```", "⁂ Coop\nquoted\n\n⁂ Completion\nquoted",
+	]) for (const sub of [
+		subagentBlock("⁂").replace("stay read-only.", `stay read-only.\n\n${quote}`),
+		`${subagentBlock("⁂")}\n\n${quote}`,
+	].map((text) => text.replaceAll("\n", eol))) {
+		assert.equal(extractOmpPromptParts([block0, block1, sub]).subagentPrompt, sub, JSON.stringify(quote));
+		assert.ok(isAgentPrompt([block0, sub]));
+	}
+});
+
+test("text that only mentions a Role section is not a subagent prompt", () => {
+	const quoted = "⁂ Role\nquoted by the user";
+	const project = block1.replace("Use ~/.omp", `${quoted}\nUse ~/.omp`).replace("APPEND TEXT", `APPEND TEXT\n${quoted}`);
+	const head = block0.replace("- demo: Demo", `- demo: Demo\n${quoted}`);
+	for (const blocks of [
+		[head, project],
+		[quoted, block1], // a custom system prompt
+		[block0, block1, `notes\n${quoted}`],
+		[block0, block1, "⁂ Roles\nnot the section"],
+		[block0, block1, quoted],
+		[block0, block1, subagentBlock("⁂").replace("⁂ Coop", "§ Coop")],
+	]) assert.equal(extractOmpPromptParts(blocks).subagentPrompt, undefined);
+	assert.equal(composeAppend(extractOmpPromptParts([quoted, block1])).split(quoted).length, 2, "the custom prompt is sent once");
+	const repeated = `⁂ Role\n${"⁂ Coop\n".repeat(50_000)}`;
+	const started = performance.now();
+	assert.equal(extractOmpPromptParts([block0, block1, repeated]).subagentPrompt, undefined);
+	assert.ok(performance.now() - started < 1000, "an incomplete block is rejected in linear time");
+});
+
+test("prompt blocks that are not forwarded are listed by index, label and length, without their text", () => {
+	const sub = subagentBlock("⁂");
+	assert.deepEqual(droppedPromptBlocks([block0, block1, sub]), []);
+	assert.deepEqual(droppedPromptBlocks([block0, block1, sub, sub]), [`#2 role (${sub.length} chars)`]);
+	assert.deepEqual(droppedPromptBlocks(["custom prompt", block1]), []);
+	assert.deepEqual(droppedPromptBlocks(undefined), []);
+	const memories = "\n<memories>\nPRIVATE FACT\n</memories>";
+	assert.deepEqual(droppedPromptBlocks([block0, memories, block1, "PRIVATE LINE", "⁂ Role\nPRIVATE ROLE"]), [
+		`#1 memories (${memories.length} chars)`, "#3 other (12 chars)", "#4 role (19 chars)",
+	]);
+});
+
 // --- message conversion ---
 
 test("OMP developer messages reach Claude as user text", () => {
@@ -404,6 +504,11 @@ test("forwards the <memories> block OMP promotes after the project block", () =>
 		assert.ok(composeAppend(parts).endsWith(recallBlock));
 		assert.doesNotMatch(composeAppend(parts, { memories: false }), /MARKER/);
 	}
+	// OMP 19.8 recalls only for the main agent. If a subagent gets such a block, it is not lost silently.
+	const sub = subagentBlock("⁂");
+	const parts = extractOmpPromptParts([capabilityHead("⁂"), block1, sub, recallBlock]);
+	assert.ok(composeAppend(parts).endsWith(`${recallBlock}\n\n${sub}`), "the subagent's block stays last");
+	assert.doesNotMatch(composeAppend(parts, { memories: false }), /MARKER/);
 });
 
 test("text that only mentions <memories> is not taken for a recall block", () => {
@@ -505,7 +610,7 @@ test("a rule that mentions another block's closing tag keeps its later text", ()
 		const parts = extractOmpPromptParts([head, block1]);
 		assert.match(parts.skillsAndRules, /KEEP THIS\n⁂ Mark\n<\/generic-rules>$/);
 		assert.match(parts.capabilities, /agent:\/\/peers[\s\S]*TOOL DOCS TAIL$/);
-		assert.deepEqual(unknownPromptParts([head, block1]), []);
+		assert.deepEqual(droppedPromptBlocks([head, block1]), []);
 	}
 });
 
@@ -529,7 +634,7 @@ test("the user's own <memories> text stays append text", () => {
 	assert.match(composeAppend(parts, { memories: false }), /MARKER/);
 	const prelude = extractOmpPromptParts([capabilityHead("⁂"), recallBlock, block1]);
 	assert.equal(prelude.memories, undefined, "a block before the project block is not OMP's recall");
-	assert.deepEqual(unknownPromptParts([capabilityHead("⁂"), recallBlock, block1]), [`block 1 (${recallBlock.length} chars)`]);
+	assert.deepEqual(droppedPromptBlocks([capabilityHead("⁂"), recallBlock, block1]), [`#1 memories (${recallBlock.length} chars)`]);
 });
 
 test("a fixed SDK prompt is forwarded whole, its promoted recall by the memories switch", () => {
@@ -548,7 +653,7 @@ test("code samples and rule bodies do not move the section boundaries", () => {
 	const parts = extractOmpPromptParts([head, block1]);
 	assert.equal(parts.capabilities, extractOmpPromptParts([capabilityHead("⁂"), block1]).capabilities);
 	assert.match(parts.skillsAndRules, /Rule body[\s\S]*SAMPLE/);
-	assert.deepEqual(unknownPromptParts([head, block1]), []);
+	assert.deepEqual(droppedPromptBlocks([head, block1]), []);
 });
 
 test("reordered sections are forwarded once and the tool inventory stays out", () => {
@@ -566,16 +671,18 @@ test("the capability note names only tools Claude can call", () => {
 });
 
 test("names prompt parts the bridge has no decision for, without their content", () => {
-	assert.deepEqual(unknownPromptParts([capabilityHead("⁂"), "# Browser user sessions\nx", block1, recallBlock]), []);
+	assert.deepEqual(droppedPromptBlocks([capabilityHead("⁂"), "# Browser user sessions\nx", block1, recallBlock]), []);
 	const head = capabilityHead("⁂")
 		.replace("# Tool Inventory", "# New Capability\nSECRET\n\n# Tool Inventory")
 		.replace("⁂ Workflow", "⁂ New Section\nSECRET\n\n⁂ Workflow");
-	assert.deepEqual(unknownPromptParts([head, block1, "# Extension notes\nSECRET"]), [
+	assert.deepEqual(droppedPromptBlocks([head, block1, "# Extension notes\nSECRET"]), [
 		"Runtime section 3 (23 chars)",
-		"section 2 after Runtime",
-		"block 2 (24 chars)",
+		"section 2 after Runtime (20 chars)",
+		"#2 other (24 chars)",
 	]);
-	assert.deepEqual(unknownPromptParts(["CUSTOM\n# Anything", block1]), [], "a custom prompt is forwarded whole");
+	assert.deepEqual(droppedPromptBlocks(["CUSTOM\n# Anything", block1]), [], "a custom prompt is forwarded whole");
+	assert.deepEqual(droppedPromptBlocks([capabilityHead("⁂"), subagentBlock("⁂"), recallBlock]), [`#2 memories (${recallBlock.length} chars)`],
+		"without a project block the recall is not forwarded, so it is reported");
 });
 
 test("Windows child env handles mixed-case parent session vars, guards, and opt-outs", { skip: process.platform !== "win32" }, () => {

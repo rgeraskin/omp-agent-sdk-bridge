@@ -33,7 +33,7 @@ import { extractAllToolResults as _extractAllToolResults, type McpResult } from 
 import { QueryContext, type RequestTraceHooks } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
-import { composeAppend, customPromptParts, extractOmpPromptParts, isAgentPrompt, unknownPromptParts } from "./omp-prompt.js";
+import { composeAppend, customPromptParts, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
 import { authRouteNotice, ccChildEnv, checkBillingRoute, getEnvValue, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
 import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
@@ -2404,10 +2404,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// snapshot as labelled input because they never need to execute tools.
 	const requestPrompt = context.systemPrompt;
 	const sessionPrompt = ctx?.getSystemPrompt?.();
-	const hasProjectPrompt = isAgentPrompt(requestPrompt);
+	const hasAgentPrompt = isAgentPrompt(requestPrompt);
 	const isAgent = sessionPrompt && (sessionPrompt.length > 0 || requestPrompt?.length === 0)
 		? requestPrompt?.length === sessionPrompt.length && sessionPrompt.every((block, i) => block === requestPrompt[i])
-		: hasProjectPrompt;
+		: hasAgentPrompt;
 	if (sideRequest ? !persistent : !isAgent) {
 		if (unsupportedChoice) throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 		if (dispatch) await dispatch();
@@ -2449,7 +2449,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const cliModel = runtime.cliModelId;
 	const thinking = planThinking(model, options ?? {});
 	const cwd = options?.cwd ?? process.cwd();
-	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : customPromptParts(requestPrompt);
+	const promptParts = hasAgentPrompt ? extractOmpPromptParts(requestPrompt) : customPromptParts(requestPrompt);
+	// Logged here, not with the fresh query: a continuation can bring new blocks too.
+	const droppedBlocks = DEBUG && hasAgentPrompt ? droppedPromptBlocks(requestPrompt) : [];
+	if (droppedBlocks.length) debug(`provider: OMP prompt blocks not forwarded: ${droppedBlocks.join("; ")}`);
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
 	const forward = { ...forwardSettings(providerSettings.forward), tools: mcpTools.map((tool) => tool.name) };
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
@@ -2758,8 +2761,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		`resume=${resumeSessionId?.slice(0, 8) ?? "none"}${fork ? " (fork)" : ""} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
 		`append=${systemPromptAppend?.length ?? 0}ch persona=${personaStyle ? "output-style" : promptParts.personality ? "appended" : "none"} strictMcp=${strictMcpConfigEnabled} session=${sessionKey}${sideRequest ? " (side)" : ""}`,
 		`promptLen=${promptText.length} promptBlocks=${promptBlocks?.length ?? 0}`);
-	const unknownParts = DEBUG && hasProjectPrompt ? unknownPromptParts(requestPrompt) : [];
-	if (unknownParts.length) debug(`provider: OMP prompt parts not forwarded: ${unknownParts.join("; ")}`);
 
 	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
@@ -3158,7 +3159,8 @@ async function promptAndWait(
 	const policy = askClaudeToolPolicy(mode);
 	// OMP does not expose the calling session's instruction catalog to extensions.
 	// Do not resolve its instruction URLs via the process-global catalog.
-	const append = composeAppend(extractOmpPromptParts(options.systemPrompt), {
+	// A calling subagent's own role and completion rules are not the delegated Claude's.
+	const append = composeAppend({ ...extractOmpPromptParts(options.systemPrompt), subagentPrompt: undefined }, {
 		personality: false, ...options.forward, skills: false,
 		// Its Claude works with Claude Code's own tools, not OMP's, and gets no recalled memories it was not given.
 		capabilities: false, memories: false,

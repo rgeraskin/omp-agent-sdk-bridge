@@ -7,7 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
-- Forward OMP's internal URLs, the tools it runs as `bash` commands (`recall`, `retain`, `lsp`, …) and the `<memories>` block its memory backend recalled. Claude was told to use memory but not how, and did not see the facts recalled at the start of a session. Turn them off with `provider.forward.capabilities` and `provider.forward.memories`. The debug log now says when OMP's prompt has a part the bridge does not know, by position and size only.
+- Forward a subagent's own prompt block (agent definition, shared `context`, peer and completion instructions) to Claude. It was dropped silently, so subagents on bridge models never saw their own instructions. Prompt blocks that are still not forwarded are listed in the debug log by index, kind and length.
+- Recognize a subagent prompt that starts with OMP's default harness even when an extension hook removed its `<project-context>` block. The harness text was forwarded as custom text, and without a bound session prompt the subagent ran as a one-shot call without tools.
+- Forward OMP's internal URLs, the tools it runs as `bash` commands (`recall`, `retain`, `lsp`, …) and the `<memories>` block its memory backend recalled. Claude was told to use memory but not how, and did not see the facts recalled at the start of a session. Turn them off with `provider.forward.capabilities` and `provider.forward.memories`. The debug log's list of prompt blocks that are not forwarded now also has unknown sections of OMP's main prompt, and skips the blocks the bridge leaves out on purpose.
 
 ## [0.11.10] - 2026-12-25
 

@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Keep the running Claude Code session when a reply contains redacted thinking. Its tool results were reported to Claude as interrupted and sent again in a new session, and in an unsaved OMP session the turn failed.
 - Let OMP's side requests (idle recaps, prompt suggestions, subagent completion probes, the first question of a `/btw`) reuse the main conversation's prompt cache instead of writing it all again. Their session now starts as a copy of Claude Code's own records for the main conversation, also while the main turn is running. It is still rebuilt from OMP's history when no matching records are available. The main session is only read.
 - In a saved session, run side requests in the directory of the main conversation's Claude session, when it has one. OMP doesn't send a directory with them, so the bridge used the one of the OMP process.
 

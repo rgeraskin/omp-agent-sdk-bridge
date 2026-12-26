@@ -33,7 +33,7 @@ import { extractAllToolResults as _extractAllToolResults, type McpResult } from 
 import { QueryContext, type RequestTraceHooks } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
-import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
+import { composeAppend, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
 import { authRouteNotice, ccChildEnv, checkBillingRoute, getEnvValue, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
 import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
@@ -2597,6 +2597,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// OMP sends no cwd with a side request; it belongs to the main conversation's directory.
 	const cwd = options?.cwd ?? parentMirror?.cwd ?? process.cwd();
 	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
+	// Logged here, not with the fresh query: a continuation can bring new blocks too.
+	const droppedBlocks = DEBUG && hasProjectPrompt ? droppedPromptBlocks(requestPrompt) : [];
+	if (droppedBlocks.length) debug(`provider: OMP prompt blocks not forwarded: ${droppedBlocks.join("; ")}`);
 	const forward = forwardSettings(providerSettings.forward);
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
 		!providerSettings.claudeOutputStyle && providerSettings.personaAs !== "append");
@@ -3328,7 +3331,8 @@ async function promptAndWait(
 	const policy = askClaudeToolPolicy(mode);
 	// OMP does not expose the calling session's instruction catalog to extensions.
 	// Do not resolve its instruction URLs via the process-global catalog.
-	const append = composeAppend(extractOmpPromptParts(options.systemPrompt), {
+	// A calling subagent's own role and completion rules are not the delegated Claude's.
+	const append = composeAppend({ ...extractOmpPromptParts(options.systemPrompt), subagentPrompt: undefined }, {
 		personality: false, ...options.forward, skills: false,
 	});
 	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });

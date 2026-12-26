@@ -731,6 +731,35 @@ console.log("ok   an immediate successor retains its own MCP tool-result routing
 	assert.equal(queries.at(-1).options.debugFile, undefined, "routine debugging does not enable SDK captures");
 }
 console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr");
+{
+	const logged = readFileSync(debugPath, "utf8").length;
+	const subagent = "⁂ Role\nfixture agent\n\n⁂ Context\nfixture context\n\n⁂ Coop\nfixture\n\n⁂ Completion\nfixture result";
+	const systemPrompt = ["custom fixture prompt", "<project-context>\nfixture\n</project-context>", subagent, "PRIVATE EXTENSION LINE"];
+	const options = { sessionId: "dropped-blocks", cwd: agentDir };
+	messages = async function* () {
+		yield toolRequest("toolu_dropped");
+		await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+		yield success("dropped blocks reply");
+	};
+	const call = await registered.streamSimple(model, { ...context, systemPrompt }, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	assert.equal(queries.at(-1).options.systemPrompt.append,
+		`custom fixture prompt\n\n<project-context>\nfixture\n</project-context>\n\n${subagent}`);
+	const started = queries.length;
+	const reply = await registered.streamSimple(model, {
+		...context, systemPrompt: [...systemPrompt, "<memories>\nPRIVATE FACT\n</memories>"],
+		messages: [...context.messages, call, toolResult("toolu_dropped", "dropped blocks result")],
+	}, options).result();
+	assert.equal(reply.content[0]?.text, "dropped blocks reply");
+	assert.equal(queries.length, started, "a new ignored block does not replace the running query");
+	const lines = readFileSync(debugPath, "utf8").slice(logged).split("\n").filter((line) => line.includes("blocks not forwarded"));
+	assert.equal(lines.length, 2);
+	assert.match(lines[0], /not forwarded: #3 other \(22 chars\)$/);
+	assert.match(lines[1], /not forwarded: #3 other \(22 chars\); #4 memories \(35 chars\)$/);
+	assert.doesNotMatch(readFileSync(debugPath, "utf8").slice(logged), /PRIVATE/);
+}
+console.log("ok   a subagent block reaches the SDK; ignored blocks are logged on fresh and continued turns, without their text");
 
 {
 	const { sessionPath } = await import("../src/session-extend.ts");
@@ -1912,6 +1941,7 @@ for (const isolated of [false, true]) {
 		getSystemPrompt: () => [
 			"You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: session instruction fixture",
 			"<project-context>session project fixture</project-context>",
+			"⁂ Role\ncalling subagent fixture\n\n⁂ Coop\nfixture\n\n⁂ Completion\nyour final message is your result",
 		],
 		sessionManager: { ...askContext.sessionManager, getBranch: () => [] },
 	};
@@ -1923,6 +1953,8 @@ for (const isolated of [false, true]) {
 	assert.equal(options.mcpServers, undefined);
 	assert.ok(!options.allowedTools.includes("mcp__custom-tools__read"));
 	assert.doesNotMatch(options.systemPrompt.append, /skill:\/\/|rule:\/\/|session instruction fixture/);
+	assert.doesNotMatch(options.systemPrompt.append, /calling subagent fixture|your final message/,
+		"a calling subagent's own prompt is not the delegated Claude's");
 	assert.match(options.systemPrompt.append, /session project fixture/);
 }
 console.log("ok   AskClaude omits unscoped instruction reads in shared and isolated delegations");

@@ -8,12 +8,20 @@
 //   - the <project-context> block (workstation, AGENTS.md / context files,
 //     workspace tree) and the user's append text (APPEND_SYSTEM.md, --append)
 //
+// A subagent also gets the block OMP renders for it (prompts/system/
+// subagent-system-prompt.md) whole: the agent definition, the shared context,
+// and how to work with peers and return a result. Only OMP's task tool knows
+// these, so no forward switch drops them.
+//
 // OMP's own harness instructions (role, tool policy, workflow) are left out:
 // they describe OMP's agent loop, and two competing frameworks in one prompt
 // make the model worse. User content is forwarded verbatim — no rewriting of
 // names or paths — so requests stay an honest description of what is running.
 //
-// Markers come from OMP's prompts/system/{system,project}-prompt.md;
+// Other blocks OMP or an extension adds are not forwarded; droppedPromptBlocks()
+// lists them for the debug log, without their text.
+//
+// Markers come from OMP's prompts/system/{system,project,subagent-system}-prompt.md;
 // tests/contract-omp.ts renders OMP's real builder and checks them.
 
 import { MCP_TOOL_PREFIX } from "./skills.js";
@@ -24,6 +32,7 @@ export interface OmpPromptParts {
 	skillsAndRules?: string;
 	projectContext?: string;
 	appendText?: string;
+	subagentPrompt?: string;
 }
 
 export interface ProjectionOptions {
@@ -43,12 +52,39 @@ const PROJECT_END = "</project-context>";
 const CRITICAL_START = "<critical>";
 const CRITICAL_END = "</critical>";
 
-function projectBlock(blocks: readonly string[]): string | undefined {
+function projectBlockIndex(blocks: readonly string[]): number {
 	for (let i = blocks.length - 1; i >= 0; i--) {
-		const block = blocks[i];
-		if (block.startsWith(PROJECT_START) && block.includes(PROJECT_END)) return block;
+		if (blocks[i].startsWith(PROJECT_START) && blocks[i].includes(PROJECT_END)) return i;
 	}
-	return undefined;
+	return -1;
+}
+
+/**
+ * The sections OMP always renders for a subagent, in order. Role alone could be an
+ * extension's own text, and so could a bare list of the headings: each needs text
+ * before the next. Not one regex, which backtracks on repeated headings.
+ */
+function isSubagentBlock(block: string): boolean {
+	const role = /^([§⁂]) Role\r?\n/.exec(block);
+	if (!role) return false;
+	let rest = block.slice(role[0].length);
+	for (const section of ["Coop", "Completion"]) {
+		const heading = new RegExp(`\\n${role[1]} ${section}\\r?\\n`).exec(rest);
+		if (!heading) return false;
+		rest = rest.slice(heading.index + heading[0].length);
+	}
+	return true;
+}
+
+/**
+ * The block OMP's task tool adds for a subagent. Its index varies with the blocks
+ * extensions add, but never is 0: that is the harness or a custom system prompt.
+ */
+function subagentBlockIndex(blocks: readonly string[]): number {
+	for (let i = blocks.length - 1; i > 0; i--) {
+		if (isSubagentBlock(blocks[i])) return i;
+	}
+	return -1;
 }
 
 function findRuntimeStart(head: string): number {
@@ -128,7 +164,7 @@ export function extractOmpPromptParts(systemPrompt: string[] | string | undefine
 	// OMP renders the harness (or the explicit custom prompt) first and the
 	// project/append block later. Headings in user text do not define sections.
 	const head = blocks[0];
-	const project = projectBlock(blocks);
+	const project = blocks[projectBlockIndex(blocks)];
 	if (head && head !== project) {
 		if (isHarnessBlock(head)) {
 			const runtimeAt = findRuntimeStart(head);
@@ -154,7 +190,21 @@ export function extractOmpPromptParts(systemPrompt: string[] | string | undefine
 		parts.projectContext = projectContext;
 		if (appendText) parts.appendText = appendText;
 	}
+	const subagent = blocks[subagentBlockIndex(blocks)];
+	if (subagent) parts.subagentPrompt = subagent;
 	return parts;
+}
+
+/** Whole blocks extractOmpPromptParts() ignores: index, length and a fixed label, never text from the block. */
+export function droppedPromptBlocks(systemPrompt: string[] | string | undefined): string[] {
+	const blocks = Array.isArray(systemPrompt) ? systemPrompt : [];
+	const used = [0, projectBlockIndex(blocks), subagentBlockIndex(blocks)];
+	return blocks.flatMap((block, i) => {
+		const text = block.trim();
+		if (!text || used.includes(i)) return [];
+		const label = text.startsWith("<memories>") ? "memories" : /^[§⁂] Role\s/.test(text) ? "role" : "other";
+		return [`#${i} ${label} (${block.length} chars)`];
+	});
 }
 
 const READ_TOOL = `${MCP_TOOL_PREFIX}read`;
@@ -172,11 +222,13 @@ export function composeAppend(parts: OmpPromptParts, opts: ProjectionOptions = {
 	}
 	if (opts.projectContext !== false && parts.projectContext) sections.push(parts.projectContext);
 	if (opts.appendText !== false && parts.appendText) sections.push(parts.appendText);
+	// Last, so the agent's role and limits are what Claude reads right before the task.
+	if (parts.subagentPrompt) sections.push(parts.subagentPrompt);
 	return sections.length ? sections.join("\n\n") : undefined;
 }
 
 /** True when the prompt is OMP's main agent prompt rather than a one-off (summary, title…). */
 export function isAgentPrompt(systemPrompt: string[] | string | undefined): boolean {
 	const blocks = Array.isArray(systemPrompt) ? systemPrompt : systemPrompt ? [systemPrompt] : [];
-	return projectBlock(blocks) !== undefined;
+	return projectBlockIndex(blocks) !== -1;
 }

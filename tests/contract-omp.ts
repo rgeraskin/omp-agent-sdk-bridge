@@ -5,6 +5,7 @@
 // Needs bun: OMP's sources use bun text imports. This file only reads.
 
 import { join } from "node:path";
+import subagentTemplate from "@oh-my-pi/pi-coding-agent/prompts/system/subagent-system-prompt" with { type: "text" };
 import { ccChildEnv } from "../src/child-env.ts";
 
 const agentDir = process.env.OCB_CONTRACT_DIR;
@@ -22,7 +23,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 try {
 	const { buildSystemPrompt } = await import("@oh-my-pi/pi-coding-agent/system-prompt");
-	const { composeAppend, extractOmpPromptParts, isAgentPrompt } = await import("../src/omp-prompt.ts");
+	const { composeAppend, droppedPromptBlocks, extractOmpPromptParts, isAgentPrompt } = await import("../src/omp-prompt.ts");
 
 	const { systemPrompt } = await buildSystemPrompt({
 		cwd: agentDir,
@@ -48,6 +49,23 @@ try {
 	const append = composeAppend(parts) ?? "";
 	check("OMP's harness role line is not forwarded", !append.includes("trusted coding assistant"));
 	check("OMP's tool policy section is not forwarded", !append.includes("Tool Policy") && !append.includes("# Specialized Tools"));
+
+	// OMP's task tool renders this template and adds it after the default blocks (task/executor.ts).
+	// Not a static import: pi-utils reads PI_CODING_AGENT_DIR while loading, and it is set above.
+	const { prompt } = await import("@oh-my-pi/pi-utils");
+	const subagentPrompt = prompt.render(subagentTemplate, {
+		agent: "CONTRACT AGENT DEFINITION", context: "CONTRACT SHARED CONTEXT", cwd: agentDir,
+		ircPeers: [], ircParkedCount: 0, ircOmittedCount: 0, ircSelfId: "ContractAgent", workPoolYieldItems: [],
+	});
+	const subagentAppend = composeAppend(extractOmpPromptParts([...systemPrompt, subagentPrompt])) ?? "";
+	check("a subagent's agent definition and shared context are forwarded",
+		subagentAppend.includes("CONTRACT AGENT DEFINITION") && subagentAppend.includes("CONTRACT SHARED CONTEXT"),
+		JSON.stringify(subagentPrompt.slice(0, 200)));
+	check("a subagent gets the main agent's append plus its own block, nothing else",
+		subagentAppend === `${append}\n\n${subagentPrompt}`);
+	check("every block of OMP's main and subagent prompts is used",
+		droppedPromptBlocks([...systemPrompt, subagentPrompt]).length === 0,
+		JSON.stringify(droppedPromptBlocks([...systemPrompt, subagentPrompt])));
 
 	// Config: provider settings are global-only; a project can only narrow AskClaude.
 	const { loadConfig } = await import("../src/config.ts");

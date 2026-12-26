@@ -12,8 +12,6 @@ function outboundBlock(block: ContentBlock): unknown {
 			return { type: "text", text: block.text };
 		case "thinking":
 			return { type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.thinkingSignature || "" };
-		case "redactedThinking":
-			return { type: "redactedThinking", data: block.data };
 		case "toolCall":
 			return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
 		case "image":
@@ -35,6 +33,13 @@ function canonicalObjectKeys(_key: string, value: unknown): unknown {
 
 /** Hash outbound content, tool pairing, and metadata that affects replay. */
 export function messageFingerprint(message: Message): string {
+	if (message.role === "assistant" && message.content.some((block) => block.type === "redactedThinking")) {
+		// Kept apart from the rest, so replyMatches can tell a dropped block from a change to the others.
+		const rest = messageFingerprint({ ...message, content: message.content.filter((block) => block.type !== "redactedThinking") });
+		const redacted = message.content.map((block) => block.type === "redactedThinking" ? block.data : null);
+		const source = [redacted, protectedThinkingModel(message), message.timestamp];
+		return `${rest}.${createHash("sha256").update(JSON.stringify(source)).digest("base64url")}`;
+	}
 	const hash = createHash("sha256");
 	// OMP annotates retained blocks with display/timing metadata (e.g. tool-call
 	// intent/index, thinking duration stamped separately by stream wrappers).
@@ -50,6 +55,13 @@ export function messageFingerprint(message: Message): string {
 		hash.update(JSON.stringify([protectedThinkingModel(message), message.timestamp]));
 	}
 	return hash.digest("base64url");
+}
+
+/** Compare a reply the bridge sent with OMP's copy. OMP's stream wrapper drops redacted thinking for
+ * providers outside its official endpoints, so a copy without any of those blocks still matches if the
+ * others are unchanged. Its model and timestamp then count only if signed thinking remains. */
+export function replyMatches(sent: string | undefined, current: string | undefined): boolean {
+	return sent === current || (sent !== undefined && sent.split(".")[0] === current);
 }
 
 export function historyMatches(previous: readonly string[], current: readonly string[], length: number): boolean {

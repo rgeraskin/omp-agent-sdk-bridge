@@ -3245,6 +3245,125 @@ async function withSessionTool({ settings, sessionManager = SessionManager.inMem
 }
 console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round");
 
+{
+	const { z } = await import("zod");
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const opaque = { type: "redacted_thinking", data: "b3BhcXVlLXdpcmU=" };
+	const kept = { type: "redactedThinking", data: opaque.data };
+	const uuid = "00000000-0000-4000-8000-00000000f1a3";
+	const reply = (id, name) => ({ type: "assistant", message: { content: [
+		opaque, { type: "text", text: "Checking." }, { type: "tool_use", id, name: `mcp__custom-tools__${name}`, input: {} },
+	] } });
+	const callTool = (name) => withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+		client.callTool({ name, arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+	const redacted = (message) => message.content.filter((block) => block.type === "redactedThinking");
+
+	// A real unsaved OMP session: there is no transcript to rebuild a replaced query from.
+	const before = queries.length;
+	let delivered;
+	await withSessionTool({
+		name: "fixture_redacted", parameters: z.object({}),
+		execute: async () => ({ content: [{ type: "text", text: "tool output" }], details: {} }),
+	}, async (session) => {
+		messages = async function* (_, input) {
+			yield reply("toolu_redacted_unsaved", "fixture_redacted");
+			delivered = (await callTool("fixture_redacted")).content[0]?.text;
+			yield { type: "assistant", message: { content: [opaque, { type: "text", text: "continued" }] } };
+			yield success("continued");
+			if (!(await input.next()).done) yield success("followed up");
+		};
+		for (const [prompt, text] of [["Use the fixture.", "continued"], ["And then?", "followed up"]]) {
+			await session.prompt(prompt);
+			const answer = session.messages.findLast(({ role }) => role === "assistant");
+			assert.equal(answer.stopReason, "stop", answer.errorMessage);
+			assert.equal(answer.content.find(({ type }) => type === "text")?.text, text);
+		}
+		assert.equal(delivered, "tool output");
+		assert.equal(queries.length, before + 1, "the unsaved query that made the call gets its result and the next prompt");
+		assert.deepEqual(session.messages.filter(({ role }) => role === "assistant").flatMap(redacted), [], "OMP dropped the blocks");
+	});
+
+	// OMP's own stream drops the block from the reply it hands back. The bridge's stream keeps it.
+	const apiKey = await registry.getApiKey(model);
+	const prompt = context.messages[0];
+	const edit = (message, type, change) => ({ ...message, content: message.content.map((block) => block.type === type ? { ...block, ...change } : block) });
+	const text = (call) => edit(call, "text", { text: "Edited." });
+	const drop = (call) => ({ ...call, content: call.content.filter((block) => block.type !== "redactedThinking") });
+	for (const [path, stream, blocks, edits] of [
+		["dropped", streamSimple, [], {
+			text, "tool arguments": (call) => edit(call, "toolCall", { arguments: { path: "other" } }),
+			order: (call) => ({ ...call, content: call.content.toReversed() }),
+			"added thinking": (call) => ({ ...call, content: [{ type: "thinking", thinking: "new", thinkingSignature: "sig" }, ...call.content] }),
+		}],
+		["kept", registered.streamSimple, [kept], {
+			text, "text and dropped block": (call) => text(drop(call)),
+			"replaced block": (call) => edit(call, "redactedThinking", { data: "b3RoZXI=" }),
+			"block from another model": (call) => ({ ...call, model: "claude-opus-5-5" }),
+		}],
+	]) {
+		const send = (messages, options, selected = model) => stream(selected, { ...context, messages }, { ...options, apiKey });
+		const start = async (name) => {
+			const options = { sessionId: `redacted-${path}-${name}`, cwd: agentDir };
+			messages = async function* (closed) {
+				yield reply("toolu_redacted_saved", "read");
+				await Promise.race([closed, callTool("read").then((result) => { delivered = result.content[0]?.text; })]);
+				yield { type: "assistant", uuid, message: { content: [opaque, { type: "text", text: "continued" }] } };
+				yield success("continued");
+			};
+			const call = await send([prompt], options).result();
+			assert.equal(call.stopReason, "toolUse", call.errorMessage);
+			assert.deepEqual(redacted(call), blocks, path);
+			return { options, call, parked: queries.at(-1) };
+		};
+		const result = toolResult("toolu_redacted_saved", "saved output");
+		{
+			delivered = undefined;
+			const { options, call, parked } = await start("unchanged");
+			const answer = await send([prompt, call, result], options).result();
+			await new Promise(setImmediate);
+			assert.equal(answer.stopReason, "stop", answer.errorMessage);
+			assert.equal(delivered, "saved output", path);
+			assert.equal(queries.at(-1), parked, `${path}: the running query receives its result`);
+			assert.deepEqual(redacted(answer), blocks, path);
+			// The finished reply still matches too: Auto-Learn forks its session and a follow-up resumes it.
+			const mirrorId = parked.options.sessionId;
+			const mirror = sessionPath(mirrorId, agentDir);
+			mkdirSync(dirname(mirror), { recursive: true });
+			writeFileSync(mirror, JSON.stringify({ type: "assistant", uuid, sessionId: mirrorId }) + "\n");
+			const followUp = [prompt, call, result, answer, { ...prompt, timestamp: 9 }];
+			for (const [forkSession, extra] of [[true, { sessionId: `redacted-${path}-fork`, promptCacheKey: options.sessionId }], [undefined, {}]]) {
+				messages = [success("next")];
+				assert.equal((await send(followUp, { ...options, ...extra }).result()).stopReason, "stop");
+				await new Promise(setImmediate);
+				assert.equal(queries.at(-1).options.resume, mirrorId, `${path}: the mirror is not rebuilt`);
+				assert.equal(queries.at(-1).options.forkSession, forkSession);
+				assert.match(readFileSync(mirror, "utf8"), new RegExp(uuid));
+			}
+		}
+		for (const [name, change] of [...Object.entries(edits), ["model switch", (call) => call]]) {
+			const { options, call, parked } = await start(name);
+			messages = [success("rebuilt")];
+			const changed = change(call);
+			const selected = name === "model switch" ? registry.find("claude-bridge", "claude-opus-5-5") : model;
+			const answer = await send([prompt, changed, result], options, selected).result();
+			await new Promise(setImmediate);
+			assert.equal(answer.stopReason, "stop", answer.errorMessage);
+			assert.equal(parked.closed, true, `${path}, ${name}: a real edit still replaces the query`);
+			const replacement = queries.at(-1);
+			assert.notEqual(replacement, parked, `${path}, ${name}`);
+			const mirror = readFileSync(sessionPath(replacement.options.resume, agentDir), "utf8");
+			assert.match(mirror, /saved output/);
+			assert.doesNotMatch(mirror, /incompatible content/);
+			// Only a block OMP still holds, written by the model being asked, goes back to Claude.
+			const replayed = name === "replaced block" ? "b3RoZXI=" : name === "text" && path === "kept" ? opaque.data : undefined;
+			assert.deepEqual(mirror.trim().split("\n").map(JSON.parse).filter((record) => record.type === "assistant")
+				.flatMap((record) => record.message.content).filter((block) => block.type === "redacted_thinking").map((block) => block.data),
+			replayed ? [replayed] : [], `${path}, ${name}`);
+		}
+	}
+}
+console.log("ok   redacted thinking that OMP drops does not interrupt a tool round, and real edits still replace it");
+
 if (btwReads) {
 	const { btwPromptMessage, runBtwTurn } = await import("@oh-my-pi/pi-coding-agent/session/btw-turn");
 	const { sessionPath } = await import("../src/session-extend.ts");

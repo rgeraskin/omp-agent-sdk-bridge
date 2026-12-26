@@ -1,0 +1,120 @@
+name: Upstream watch
+
+# This fork's master carries pull requests that upstream has not merged yet. A red run means
+# there is something to do, and GitHub mails it; the run summary says what. The workflow only
+# reads: it never pushes, so merging stays a local step.
+# GitHub turns the schedule off after 60 days without activity in a public repository.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    name: Merge upstream main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Try the merge
+        id: merge
+        run: |
+          git fetch --no-tags https://github.com/poog26/omp-agent-sdk-bridge.git main
+          behind=$(git rev-list --count HEAD..FETCH_HEAD)
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          if [ "$behind" = 0 ]; then
+            echo "master contains upstream main." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "### $behind upstream commits are not in master"
+            echo '```'
+            git log --no-merges --format='%h %s' HEAD..FETCH_HEAD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          git config user.name upstream-watch
+          git config user.email upstream-watch@users.noreply.github.com
+          if ! git merge --no-edit FETCH_HEAD; then
+            {
+              echo "The merge conflicts in:"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Set up Node
+        if: steps.merge.outputs.behind != '0'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Set up Bun
+        if: steps.merge.outputs.behind != '0'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Check the merged tree
+        if: steps.merge.outputs.behind != '0'
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run test:contract
+
+      - name: Ask for the merge
+        if: steps.merge.outputs.behind != '0'
+        run: |
+          echo "It merges cleanly and the checks pass. Merge upstream main into master." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  omp:
+    name: Latest OMP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Compare versions
+        id: omp
+        run: |
+          tested=$(jq -r '.packages["node_modules/@oh-my-pi/pi-coding-agent"].version' package-lock.json)
+          latest=$(npm view @oh-my-pi/pi-coding-agent version)
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Lockfile has OMP $tested, npm has $latest." >> "$GITHUB_STEP_SUMMARY"
+
+      # Green with a newer OMP needs no action: the package accepts any version from 19.3.0.
+      - name: Check with the latest OMP
+        if: steps.omp.outputs.tested != steps.omp.outputs.latest
+        env:
+          OMP: ${{ steps.omp.outputs.latest }}
+        run: |
+          npm ci --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund \
+            "@oh-my-pi/pi-agent-core@$OMP" "@oh-my-pi/pi-ai@$OMP" "@oh-my-pi/pi-catalog@$OMP" \
+            "@oh-my-pi/pi-coding-agent@$OMP" "@oh-my-pi/pi-tui@$OMP" "@oh-my-pi/pi-utils@$OMP"
+          npm run typecheck
+          npm test
+          npm run test:contract

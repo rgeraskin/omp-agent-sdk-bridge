@@ -31,6 +31,8 @@
 	},
 	"files": [
 		"src",
+		"skills",
+		"agents",
 		"README.md",
 		"LICENSE",
 		"NOTICE",

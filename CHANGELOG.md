@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- An `ask-claude` skill and read-only `claude-opus`, `claude-sonnet` and `claude-haiku` task agents. Ask your model to ask Claude, and Claude reads the whole conversation through `session://` and answers read-only as an ordinary bridge turn, so it also works with Hide Secrets on, where AskClaude is unavailable. The level follows `task.perCallModel` and `task.enableEffort`. See "Asking Claude through a subagent" in the README.
+
+### Changed
+- AskClaude's Hide Secrets refusal now points the model to the `ask-claude` skill, so a model that tries AskClaude first can go on to the skill.
+
 ### Fixed
 - When a connection breaks in the middle of a tool call and Claude Code retries, stop OMP from running the unfinished call with truncated arguments.
 - When a connection breaks after a finished tool call, run that call and continue, instead of failing the turn with "Claude Code replaced a cut-off reply".

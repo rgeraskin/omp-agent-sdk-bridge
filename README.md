@@ -12,6 +12,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 - **Your OMP setup reaches Claude**: your `PERSONALITY.md`, skills, rules, AGENTS.md/context files and `APPEND_SYSTEM.md` are forwarded verbatim.
 - **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
+- **`ask-claude` skill**: the same question asked through a read-only task agent, which also works with OMP's Hide Secrets on.
 
 Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.8.14; the previously advertised 18.15 release lacks required extension APIs. A custom `provider.pathToClaudeCodeExecutable` needs at least Claude Code 2.1.327 (2.1.354+ for Opus and Sonnet 5.6).
 
@@ -158,7 +159,7 @@ Compaction summaries, titles and recaps also report their usage to OMP, so they 
 
 ## AskClaude tool
 
-AskClaude is unavailable unless OMP’s **Hide Secrets** (`secrets.enabled`) is `off` — OMP 19.4.2+ defaults it to `auto`, which also blocks delegation — or when the bridge cannot determine the calling session’s policy. This applies to isolated delegation too: its tool arguments can contain values OMP restored for local use.
+AskClaude is unavailable unless OMP’s **Hide Secrets** (`secrets.enabled`) is `off` — OMP 19.4.2+ defaults it to `auto`, which also blocks delegation — or when the bridge cannot determine the calling session’s policy. This applies to isolated delegation too: its tool arguments can contain values OMP restored for local use. The refusal points the model to the [`ask-claude` skill](#asking-claude-through-a-subagent-ask-claude-skill), which works with Hide Secrets on.
 
 To ask Claude with Hide Secrets on, type `^` in the prompt, pick a claude-bridge model and write your request, for example `Have ^claude-bridge/claude-opus-5-6 review this plan`. OMP runs Claude as a [subagent](https://github.com/can1357/oh-my-pi/blob/main/docs/task-agent-discovery.md#user-tagged-model-agents), whose requests go through OMP’s secret filter like any other bridge turn. Unlike AskClaude, it does not see the conversation, only the task your current model writes for it, and it has OMP’s normal subagent tools, so say so if you want a read-only review.
 
@@ -175,6 +176,41 @@ Available whenever the active provider is **not** claude-bridge. Ask your curren
 `read` and `none` use an allowlist with permission prompts off, so Claude Code tools added in the future (or Windows-only ones like PowerShell) can't slip in. Lock out `full` with `askClaude.allowFullMode: false`; the tool then also registers with OMP's read-only approval tier, rejects explicit full-mode calls, and normalizes conflicting full-mode defaults to `read`.
 
 AskClaude does not forward OMP's Skills & Rules section or resolve `skill://` and `rule://` URLs: OMP does not expose a session-scoped instruction catalog to the tool. Called from a subagent, it does not forward that subagent's own prompt either. This applies to both shared and isolated delegation. Regular bridge provider turns still use OMP's own tools for those reads.
+
+## Asking Claude through a subagent (`ask-claude` skill)
+
+The plugin also ships an `ask-claude` skill and three task agents, `claude-opus`, `claude-sonnet` and `claude-haiku`. They do what AskClaude does without its tool, so they work with Hide Secrets on. Ask your current model *"ask Claude to review this plan"* or *"ask Claude haiku what we missed"*, or run `/skill:ask-claude`. The model starts one of these agents through OMP's `task` tool. The agent is an ordinary `claude-bridge` provider turn, so OMP applies its own outbound filters, Hide Secrets included, and Claude works only with OMP's tools and approvals.
+
+- **Read-only.** The agents get OMP's `read`, `find`, `grep`, `glob`, `ast_grep` and `web_search`, no MCP servers (`mcp: none`, OMP 19.4.9+, see below) and no skills, so they can't edit files or run commands with OMP's tools. Tools that other OMP extensions register still reach every subagent, and agent frontmatter can't remove them: if one of your extensions adds a tool that writes, Claude sees it too (its prompt tells it not to use one).
+- **The whole conversation.** Claude reads the calling session through `session://<id>` (the id comes from `$PI_SESSION_ID`), with each tool output's head and tail, and opens a turn in full when the elided middle matters. Nothing is summarized for it.
+- **Model and level.** The family comes from the request (Opus by default) or from a `^claude-bridge/…` tag. A tag stays a pointer: the skill still uses the read-only agent, not the tag's full-tool `mN` agent. How the level is set depends on your OMP settings:
+
+| Setting | `task` tool offers | Levels you can ask for |
+| --- | --- | --- |
+| `task.perCallModel: on` | `model` | any level the model supports: `claude-bridge/claude-opus-5-6:medium` |
+| `task.enableEffort: true` only | `effort` | `low`, `high` (default) and `max` (the model's highest) |
+| neither (OMP's default) | — | `high` only |
+
+The reply names the model and level that actually ran, from the task result. When the level differs from the one you asked for, it says so. If Claude's model is unusable (for example excluded with `provider.excludeModels`), OMP runs a file-defined agent on the calling model instead: the skill then reports that Claude did not answer.
+
+Recommended settings for the full range in `~/.omp/agent/config.yml`:
+
+```yaml
+task:
+  perCallModel: on
+  perCallModelAllow:        # optional: per-call models only from this list
+    - claude-bridge/claude-opus-5-6
+    - claude-bridge/claude-sonnet-5-6
+    - claude-bridge/claude-haiku-5-5
+  maxEffortByModel:         # optional: keep subagents off `max`
+    claude-bridge/: xhigh
+```
+
+`perCallModel: on` lets the model pick a model for any `task` call, not only for this skill. It can pick only models your settings grant: your `modelRoles` values, the agents' own `model` lines and its own model. `perCallModelAllow` narrows that list. If it leaves out a model you use for other subagents, a per-call pick of that model is refused. `maxEffortByModel` caps a per-call level and the `effort` hint. A manual `/model` choice and a `^model:max` tag in your own prompt aren't capped.
+
+To change an agent's tools or prompt, put a file with the same `name` in `~/.omp/agent/agents/`: it overrides the plugin's.
+
+The skill and the agents load from the installed plugin (`omp plugin install`). `omp -e …/src/index.ts` loads only the extension file, so they aren't there in such a run. Judging by OMP's source, they work from 19.3.0, like the rest of the package. `mcp: none` needs 19.4.9: older releases ignore the key, so there the agents may get your MCP servers' tools. `task.maxEffortByModel` needs 19.4.3. Tested live on 19.8.4.
 
 ## Configuration
 

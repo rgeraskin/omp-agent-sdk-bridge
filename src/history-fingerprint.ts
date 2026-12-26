@@ -39,6 +39,8 @@ export function messageFingerprint(message: Message): string {
 	// OMP annotates retained blocks with display/timing metadata (e.g. tool-call
 	// intent/index, thinking duration stamped separately by stream wrappers).
 	// Hash only the fields that affect the next Claude request.
+	// OMP also drops `fallback` markers from the replies it keeps; Claude never gets them back.
+	if (message.role === "assistant") message = { ...message, content: message.content.filter((block) => block.type !== "fallback") };
 	const content = Array.isArray(message.content) ? message.content.map(outboundBlock) : message.content;
 	hash.update(JSON.stringify([message.role, content], canonicalObjectKeys));
 	if (message.role === "toolResult") hash.update(JSON.stringify([message.toolCallId, message.isError]));

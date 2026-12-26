@@ -164,7 +164,7 @@ export class QueryMeter {
 	/** Feed every stream event of the query. */
 	event(event: unknown): void {
 		if (!event || typeof event !== "object") return;
-		const e = event as { type?: unknown; message?: { usage?: unknown }; usage?: unknown };
+		const e = event as { type?: unknown; message?: { usage?: unknown }; delta?: { stop_reason?: unknown }; usage?: unknown };
 		if (e.type === "message_start") {
 			if (this.call) this.finish(true);
 			this.call = { startedAt: Date.now(), tokens: tokensFromReport(e.message?.usage), attempts: new ResponseAttempts(this.requested) };
@@ -173,7 +173,7 @@ export class QueryMeter {
 		} else if (e.type === "content_block_start") {
 			this.call?.attempts.event(e);
 		} else if (e.type === "message_delta" && this.call) {
-			tokensFromReport(e.usage, this.call.tokens);
+			tokensFromReport(this.call.attempts.reported(e.usage, e.delta), this.call.tokens);
 			this.call.attempts.event(e);
 		} else if (e.type === "message_stop" && this.call) {
 			this.finish(false);

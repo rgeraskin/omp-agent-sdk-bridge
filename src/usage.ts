@@ -3,7 +3,7 @@
 // model. The cost is an API-equivalent estimate: a subscription doesn't bill per token,
 // but it's the figure the same usage would cost on the API.
 
-import type { SDKAssistantMessage, SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { SDKAssistantMessage, SDKModelRefusalFallbackMessage, SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import { ResponseAttempts } from "./served-model.js";
 
@@ -163,7 +163,7 @@ export class ReplyUsage {
 			report = message.event.message?.usage;
 		} else if (message.event.type === "message_delta") {
 			if (message.event.delta?.stop_reason) this.state = "stopped";
-			report = message.event.usage;
+			report = this.attempts.reported(message.event.usage, message.event.delta);
 		}
 		if (message.type === "stream_event") this.attempts.event(message.event);
 		if (!report) return;
@@ -181,6 +181,11 @@ export class ReplyUsage {
 		}
 		this.total = this.prior ? combinedUsage(this.prior, current) : current;
 		return this.total;
+	}
+
+	/** Claude Code's notice that it retries the open response's refusal on another model. */
+	retrying(notice: SDKModelRefusalFallbackMessage): void {
+		this.attempts.retrying(notice);
 	}
 
 	private begin(id: string | undefined): void {

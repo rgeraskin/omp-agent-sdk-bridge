@@ -12,6 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When another model takes over partway through a reply, stop OMP from running the declined tool calls, and end a text answer normally.
 - When a reply is retried, replaced or fails partway, stop OMP from showing text twice that Claude sent once, bringing back withdrawn text or thinking, and running a kept call twice. Text that the retry itself repeats still appears twice.
 - Keep the running Claude Code session when a tool call follows a model switch, instead of rebuilding it for the tool result.
+- When Claude Code retries a refused request on another model, price each refused request by its own refusal category, in conversations and one-shot calls. 0.11.10 could leave out a billed refusal, or count a placeholder output token for a refusal that wrote nothing and so charge one that is free. The placeholder also no longer appears in the ledger. README now names the case that still can't be priced, a switch made by the API within one response, and says which refused attempts get a ledger row.
 
 ## [0.11.10] - 2026-12-25
 

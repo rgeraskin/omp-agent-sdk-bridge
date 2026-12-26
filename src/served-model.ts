@@ -4,6 +4,7 @@
 // https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing
 // https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/pricing
 
+import type { SDKModelRefusalFallbackMessage } from "@anthropic-ai/claude-agent-sdk";
 import { parseVariantId } from "./models.js";
 
 type Report = Record<string, unknown>;
@@ -35,6 +36,9 @@ export class ResponseAttempts {
 	declined: DeclinedAttempt[] = [];
 	private categories: unknown[] = [];
 	private named = false;
+	private retryCategory: unknown;
+	private startOutput: unknown;
+	private wrote = false;
 	private readonly requested: string;
 
 	constructor(requested: string) {
@@ -43,9 +47,31 @@ export class ResponseAttempts {
 
 	/** A stream event of this response, from its message_start on. */
 	event(event: any): void {
-		if (event?.type === "message_start") this.name(event.message?.model);
-		else if (event?.type === "content_block_start") this.handover(event.content_block);
-		else if (event?.type === "message_delta") this.usage(event.usage, event.delta);
+		if (event?.type === "message_start") {
+			this.name(event.message?.model);
+			this.startOutput = event.message?.usage?.output_tokens;
+		} else if (event?.type === "content_block_start") {
+			if (event.content_block?.type !== "fallback") this.wrote = true;
+			this.handover(event.content_block);
+		} else if (event?.type === "message_delta") {
+			this.usage(this.reported(event.usage, event.delta), event.delta);
+		}
+	}
+
+	/**
+	 * Claude Code is retrying this response's refusal on another model. It sends this before
+	 * the response's message_delta, from which it removes the refusal category. `original_model`
+	 * is the selected model, so it can't be used to check which model refused.
+	 */
+	retrying({ direction, scope, api_refusal_category }: SDKModelRefusalFallbackMessage): void {
+		if (direction === "retry" && scope !== "local") this.retryCategory = api_refusal_category;
+	}
+
+	/** A message_delta's usage. A refusal that wrote nothing can repeat message_start's placeholder output count. */
+	reported<T>(usage: T, delta: { stop_reason?: unknown } | undefined): T {
+		if (delta?.stop_reason !== "refusal" || this.wrote) return usage;
+		if (!usage || typeof usage !== "object" || !("output_tokens" in usage) || usage.output_tokens !== this.startOutput) return usage;
+		return { ...usage, output_tokens: 0 };
 	}
 
 	/** An unstreamed message; several can share one response id. */
@@ -74,7 +100,8 @@ export class ResponseAttempts {
 
 	private usage(usage: any, { stop_reason, stop_details }: any = {}): void {
 		if (!usage) return;
-		if (stop_reason) this.waived = stop_reason === "refusal" && usage.output_tokens === 0 && !BILLED_REFUSALS.has(stop_details?.category);
+		const category = stop_details ? stop_details.category : this.retryCategory;
+		if (stop_reason) this.waived = stop_reason === "refusal" && usage.output_tokens === 0 && !BILLED_REFUSALS.has(category);
 		const entries: any[] = Array.isArray(usage.iterations) ? usage.iterations.filter(Boolean) : [];
 		const served = entries.filter(entry => entry.type === "fallback_message").at(-1);
 		if (!served) return;

@@ -933,6 +933,8 @@ async function runOneShot(
 				for (const block of message.message.content) {
 					if (block.type === "text") assistantText += block.text;
 				}
+			} else if (message.type === "system" && message.subtype === "model_refusal_fallback") {
+				usage.retrying(message);
 			} else if (message.type === "result") {
 				logServedContextWindow("one-shot", message, model);
 				resultUsage = message.usage as unknown as Record<string, unknown>;
@@ -1861,6 +1863,7 @@ function processStreamEvent(
 
 	if (event?.type === "content_block_start") {
 		c.streamedResponse = true;
+		c.replyUsage.observe(message, servingModel(model), calculateCost);
 		if (c.autoLearnCapture && event.content_block?.type === "tool_use" &&
 			!isCaptureTool(customToolNameToPi.get(event.content_block.name))) {
 			rejectCaptureTool(c);
@@ -1869,7 +1872,6 @@ function processStreamEvent(
 		ensureTurnStarted(c);
 		if (event.content_block?.type === "fallback") {
 			applyFallback(c, event.content_block);
-			c.replyUsage.observe(message, servingModel(model), calculateCost);
 		} else if (event.content_block?.type === "text") {
 			c.turnBlocks.push({ type: "text", text: "", index: event.index });
 			c.currentPiStream!.push({ type: "text_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
@@ -2125,6 +2127,7 @@ async function consumeQuery(
 			if (message.subtype === "api_retry") reportRetry(queryCtx, message);
 			else if (message.subtype === "thinking_tokens") reportFrame(queryCtx, message, message.subtype);
 			else if (message.subtype === "model_refusal_fallback") {
+				queryCtx.replyUsage.retrying(message);
 				debug(`fallback: ${message.original_model} -> ${message.fallback_model} (${message.direction}, ${message.scope ?? "session"}, category=${message.api_refusal_category ?? "none"})`);
 			} else if (message.subtype === "model_refusal_no_fallback") {
 				debug(`fallback: ${message.original_model} refused without a retry (category=${message.api_refusal_category ?? "none"})`);

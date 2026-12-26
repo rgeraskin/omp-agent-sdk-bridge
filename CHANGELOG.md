@@ -20,6 +20,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Forward a subagent's own prompt block (agent definition, shared `context`, peer and completion instructions) to Claude. It was dropped silently, so subagents on bridge models never saw their own instructions. Prompt blocks that are still not forwarded are listed in the debug log by index, kind and length.
 - Recognize a subagent prompt that starts with OMP's default harness even when an extension hook removed its `<project-context>` block. The harness text was forwarded as custom text, and without a bound session prompt the subagent ran as a one-shot call without tools.
 - Forward OMP's internal URLs, the tools it runs as `bash` commands (`recall`, `retain`, `lsp`, …) and the `<memories>` block its memory backend recalled. Claude was told to use memory but not how, and did not see the facts recalled at the start of a session. Turn them off with `provider.forward.capabilities` and `provider.forward.memories`. The debug log's list of prompt blocks that are not forwarded now also has unknown sections of OMP's main prompt, and skips the blocks the bridge leaves out on purpose.
+- When OMP reopens a finished subagent it had parked, resume its Claude session instead of rebuilding it from OMP's history, so it can read what is still in the prompt cache. This works while OMP keeps running and reopens the subagent on the same thread, if the subagent's history is unchanged and its last run did not end with `yield`.
+- On OMP 19.5+, keep the idle cache refreshes of a parked subagent that has already come back once, for at most 30 minutes after its last turn. A subagent parked for the first time is not refreshed while parked: most are never messaged again.
 
 ## [0.11.10] - 2026-12-25
 

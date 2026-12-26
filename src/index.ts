@@ -386,6 +386,10 @@ class BridgeSession {
 	settings?: ompSettings.Settings;
 	epoch = 0;
 	closed = false;
+	/** This conversation was parked and came back, so it is likely to come back again. */
+	revived = false;
+	/** {@link mainDepartures} when this session started. */
+	startedAtDeparture = 0;
 	detached?: BridgeSession;
 
 	constructor(readonly provider: ProviderBinding, readonly isDetached = false) {}
@@ -395,6 +399,12 @@ const bridgeScope = new AsyncLocalStorage<BridgeSession>();
 let testSession: BridgeSession | undefined;
 /** The most recent detached (no OMP session) owner, so tests can inspect its mirrors. */
 let lastDetachedSession: BridgeSession | undefined;
+// Closed sessions this process can still reopen, by OMP session id. OMP disposes an idle
+// subagent's session and reopens its file in a new binding of this module when it is messaged again.
+const parkedSessions = new Map<string, BridgeSession>();
+const MAX_PARKED_SESSIONS = 64;
+/** How many times a main conversation was left: its subagents may be closed only later. */
+let mainDepartures = 0;
 // The host invokes the binding's hook in this scope. Replacing the payload
 // cannot change which runner executes the hook.
 const bindingScope = new AsyncLocalStorage<{ owner?: BridgeSession }>();
@@ -655,6 +665,55 @@ function discardWarmRecipe(owner: BridgeSession): void {
 	recipe?.cancel?.();
 }
 
+/**
+ * Clear a session that OMP is closing, but keep its own conversation for the binding that
+ * may reopen it. Only this process knows the mirror's ID, and one binding takes it over.
+ */
+function parkSession(owner: BridgeSession, sessionKey: string | undefined, clear: () => void): void {
+	const state = sessionKey === undefined ? undefined : owner.sessions.get(sessionKey);
+	if (sessionKey === undefined || !state) return clear();
+	const lastCall = owner.lastCalls.get(sessionKey);
+	const { warmBlocked } = owner;
+	// As after an abort: the interrupted Claude Code process may still be writing the file.
+	const interrupted = [...owner.activeQueryContexts].some((active) => active.mirrorSessionId === state.sessionId);
+	// Most finished subagents are never messaged again, so refreshing them all costs more than
+	// it saves. One that already came back keeps its armed refresh, within the same idle horizon.
+	const recipe = owner.warmRecipe;
+	const keepWarm = owner.revived && owner.ctx?.agent?.kind === "sub" && !interrupted &&
+		owner.startedAtDeparture === mainDepartures && recipe?.timer !== undefined && recipe.mirror === state;
+	if (keepWarm) owner.warmRecipe = undefined;
+	clear();
+	owner.sessions.set(sessionKey, interrupted ? { ...state, needsRebuild: true, forceRotate: true, completed: false } : state);
+	if (lastCall) owner.lastCalls.set(sessionKey, lastCall);
+	owner.warmBlocked = warmBlocked;
+	const replaced = parkedSessions.get(sessionKey);
+	if (replaced) discardWarmRecipe(replaced);
+	if (keepWarm) owner.warmRecipe = recipe;
+	parkedSessions.delete(sessionKey);
+	parkedSessions.set(sessionKey, owner);
+	if (parkedSessions.size > MAX_PARKED_SESSIONS) {
+		const [oldest, dropped] = parkedSessions.entries().next().value!;
+		discardWarmRecipe(dropped);
+		parkedSessions.delete(oldest);
+	}
+}
+
+/** Hand a parked conversation to the binding that reopened its OMP session. */
+function takeParkedSession(owner: BridgeSession, sessionKey: string | undefined): void {
+	const parked = sessionKey === undefined ? undefined : parkedSessions.get(sessionKey);
+	if (sessionKey === undefined || !parked) return;
+	parkedSessions.delete(sessionKey);
+	discardWarmRecipe(parked);
+	const state = parked.sessions.get(sessionKey);
+	if (!state || owner.sessions.has(sessionKey)) return;
+	owner.sessions.set(sessionKey, state);
+	const lastCall = parked.lastCalls.get(sessionKey);
+	if (lastCall) owner.lastCalls.set(sessionKey, lastCall);
+	owner.warmBlocked = parked.warmBlocked;
+	owner.revived = true;
+	debug(`session_start: resuming parked session ${state.sessionId.slice(0, 8)}`);
+}
+
 /** True when OMP's warmer will not refresh this model, so the bridge schedules the idle refreshes itself. */
 function bridgeOwnsWarming(model: Model<any>): boolean {
 	const policy = cacheRefreshPolicy.promptCacheRefresh;
@@ -689,7 +748,8 @@ function scheduleBridgeWarm(owner: BridgeSession, model: Model<any>, recipe: War
 }
 
 async function bridgeWarmTick(owner: BridgeSession, model: Model<any>, recipe: WarmRecipe): Promise<void> {
-	if (owner.closed || readyWarmRecipe(owner, model) !== recipe) return;
+	// A closed session has no recipe, unless it was parked with one.
+	if (readyWarmRecipe(owner, model) !== recipe) return;
 	const mode = ompWarmingMode(owner);
 	// Only a settled conversation has a recipe, so "streaming" (active runs only) never refreshes.
 	if (mode !== "idle") return debug(`cache-warm(bridge): OMP cache warming is ${String(mode)}`);
@@ -3546,7 +3606,13 @@ export default async function (pi: ExtensionAPI) {
 	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
 		owner.epoch++;
 		discardWarmRecipe(owner);
+		// The user is leaving the conversation its subagents worked for.
+		if (owner.ctx?.agent?.kind !== "sub") {
+			mainDepartures++;
+			for (const parked of parkedSessions.values()) discardWarmRecipe(parked);
+		}
 		owner.warmBlocked = false;
+		owner.revived = false;
 		for (const stop of owner.stopQueries) stop();
 		owner.stopQueries.clear();
 		owner.activeQueryContexts.clear();
@@ -3578,6 +3644,8 @@ export default async function (pi: ExtensionAPI) {
 		if (settings && ctx.sessionManager) askPrivacy.set(ctx.sessionManager, settings);
 		owner.ctx = ctx;
 		owner.closed = false;
+		owner.startedAtDeparture = mainDepartures;
+		takeParkedSession(owner, ctx.sessionManager?.getSessionId?.());
 		// Default billing leaves Claude Code's auth untouched; say so when the environment
 		// would route it somewhere other than the user's Claude login.
 		const billing = providerSettings.billing ?? "inherit";
@@ -3595,9 +3663,9 @@ export default async function (pi: ExtensionAPI) {
 	});
 	pi.on("session_switch", (event) => clearSessions(`session_switch:${event.reason}`));
 	pi.on("session_branch", () => clearSessions("session_branch"));
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (_event, ctx) => {
 		owner.closed = true;
-		clearSessions("session_shutdown");
+		parkSession(owner, ctx.sessionManager?.getSessionId?.(), () => clearSessions("session_shutdown"));
 		owner.ctx = undefined;
 	});
 

@@ -3126,6 +3126,81 @@ if (!ompWarmsBridge) {
 		await new Promise((resolve) => schedule(resolve, 50));
 		assert.equal(queries.length, offBefore, "cache warming off sends nothing");
 
+		// A finished subagent is parked with its session. Most are never messaged again, so only
+		// one that already came back once keeps its refreshes while parked.
+		{
+			const journal = (name) => SessionManager.create(agentDir, join(agentDir, `journal-bridge-warmer-${name}`));
+			const manager = journal("parked");
+			const sub = { kind: "sub", id: "Reviewer", name: "reviewer", depth: 1, parentId: "Main" };
+			const round = async (manager, identity = sub) => {
+				const next = await hostBinding(await bind(), manager, identity);
+				runners.push(next.runner);
+				await turn(next.options);
+				return { ...next, slot: slots.at(-1), mirrorId: queries.at(-1).options.resume ?? queries.at(-1).options.sessionId };
+			};
+			const first = await round(manager);
+			await first.runner.emit({ type: "session_shutdown" });
+			assert.equal(first.slot.cancelled, true, "a subagent parked for the first time is not refreshed");
+
+			const second = await round(manager);
+			await second.runner.emit({ type: "session_shutdown" });
+			assert.equal(second.slot.cancelled, false, "one that was messaged again keeps its refresh while parked");
+			const sent = queries.length;
+			const armed = slots.length;
+			messages = [warmUsage, warmThinking];
+			second.slot.fire();
+			await settle(() => slots.length === armed + 1);
+			assert.equal(queries.length, sent + 1);
+			assert.equal(queries.at(-1).options.resume, second.mirrorId);
+			assert.equal(queries.at(-1).options.forkSession, true);
+
+			const pendingRefresh = slots.at(-1);
+			const third = await round(manager);
+			assert.equal(pendingRefresh.cancelled, true, "reviving it hands the session over and stops the parked refreshes");
+			await third.runner.emit({ type: "session_shutdown" });
+			assert.equal(third.slot.cancelled, false);
+			await host.runner.emit({ type: "session_switch", reason: "new" });
+			assert.equal(third.slot.cancelled, true, "leaving the main conversation stops them too");
+
+			const open = await round(manager);
+			await host.runner.emit({ type: "session_switch", reason: "new" });
+			await open.runner.emit({ type: "session_shutdown" });
+			assert.equal(open.slot.cancelled, true, "a subagent closed after the main conversation was left is not refreshed");
+
+			const main = { kind: "main", id: "Main", name: "main", depth: 0 };
+			const mainManager = journal("reopened-main");
+			await (await round(mainManager, main)).runner.emit({ type: "session_shutdown" });
+			const reopenedMain = await round(mainManager, main);
+			await reopenedMain.runner.emit({ type: "session_shutdown" });
+			assert.equal(reopenedMain.slot.cancelled, true, "a closed main conversation is not refreshed");
+
+			const billed = journal("overage");
+			const extra = await round(billed);
+			assert.match((await run([overage, success("never")], context, extra.options)).errorMessage, /Extra Usage/);
+			await extra.runner.emit({ type: "session_shutdown" });
+			const unarmed = slots.length;
+			await (await round(billed)).runner.emit({ type: "session_shutdown" });
+			await round(billed);
+			assert.equal(slots.length, unarmed, "Extra Usage still blocks refreshes after a revive");
+
+			const shared = journal("replaced");
+			await (await round(shared)).runner.emit({ type: "session_shutdown" });
+			const holder = await round(shared);
+			const rival = await round(shared);
+			await holder.runner.emit({ type: "session_shutdown" });
+			assert.equal(holder.slot.cancelled, false);
+			await rival.runner.emit({ type: "session_shutdown" });
+			assert.equal(holder.slot.cancelled, true, "a replaced parked session is not refreshed");
+
+			const crowded = journal("evicted");
+			await (await round(crowded)).runner.emit({ type: "session_shutdown" });
+			const evicted = await round(crowded);
+			await evicted.runner.emit({ type: "session_shutdown" });
+			assert.equal(evicted.slot.cancelled, false);
+			for (let i = 0; i < 64; i++) await (await round(journal(`crowd-${i}`))).runner.emit({ type: "session_shutdown" });
+			assert.equal(evicted.slot.cancelled, true, "a parked session dropped from the map is not refreshed");
+		}
+
 		// 100K tokens pays off on the plan's break-even rule but not on OMP's dollar floor, so
 		// a refresh shows that a login confirmed after the turn ended still reached its recipe.
 		writeFileSync(configPath, originalConfig);
@@ -3178,6 +3253,70 @@ if (!ompWarmsBridge) {
 	assert.equal(parentQuery.closed, true);
 }
 console.log("ok   OMP parent, child and sibling lifecycle events close only their own parked query");
+{
+	// OMP parks an idle subagent: it disposes the session, then reopens its file in a new binding.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const identity = { kind: "sub", id: "Reviewer", name: "reviewer", depth: 1, parentId: "Main" };
+	const ask = (content, timestamp) => ({ role: "user", content, timestamp });
+	const mirrorText = "Claude Code's own record";
+	const settled = async (name) => {
+		const manager = SessionManager.create(cwd, join(agentDir, `journal-revive-${name}`));
+		const host = await hostBinding(await bind(), manager, identity);
+		const prompt = ask("first round", 1);
+		const reply = await run([assistant("first verdict"), success("first verdict")], { ...context, messages: [prompt] }, host.options);
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		const mirrorId = queries.at(-1).options.sessionId;
+		const file = sessionPath(mirrorId, cwd);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, `${JSON.stringify({ type: "user", sessionId: mirrorId, uuid: "u1", parentUuid: null, message: { role: "user", content: mirrorText } })}\n`);
+		manager.appendMessage(prompt);
+		manager.appendMessage(reply);
+		await manager.flush();
+		return { host, manager, mirrorId };
+	};
+	const revive = async (manager) => {
+		const reopened = await SessionManager.open(manager.getSessionFile());
+		assert.equal(reopened.getSessionId(), manager.getSessionId());
+		return { ...await hostBinding(await bind(), reopened, identity), history: reopened.buildSessionContext().messages };
+	};
+	const followUp = async (host, history) => {
+		const result = await run([success("second verdict")], { ...context, messages: [...history, ask("second round", 3)] }, host.options);
+		assert.equal(result.stopReason, "stop", result.errorMessage);
+		return queries.at(-1).options;
+	};
+
+	const parked = await settled("kept");
+	await parked.host.runner.emit({ type: "session_shutdown" });
+	const revived = await revive(parked.manager);
+	const twin = await revive(parked.manager);
+	assert.equal((await followUp(revived, revived.history)).resume, parked.mirrorId, "a revived subagent resumes the session it was parked with");
+	assert.notEqual((await followUp(twin, twin.history)).resume, parked.mirrorId, "only one binding takes a parked session over");
+	await revived.runner.emit({ type: "session_shutdown" });
+	await twin.runner.emit({ type: "session_shutdown" });
+
+	const rewritten = await settled("rewritten");
+	await rewritten.host.runner.emit({ type: "session_shutdown" });
+	const changed = await revive(rewritten.manager);
+	const { resume } = await followUp(changed, [ask("another first round", 1), ...changed.history.slice(1)]);
+	assert.doesNotMatch(readFileSync(sessionPath(resume, cwd), "utf8"), new RegExp(mirrorText), "a changed history is rebuilt, not resumed");
+	await changed.runner.emit({ type: "session_shutdown" });
+
+	const busy = await settled("busy");
+	messages = async function* (closed) { yield toolRequest("toolu_busy"); await closed; };
+	const second = ask("cut-off round", 3);
+	assert.equal((await registered.streamSimple(model, { ...context, messages: [...busy.manager.buildSessionContext().messages, second] },
+		busy.host.options).result()).stopReason, "toolUse");
+	assert.equal(queries.at(-1).options.resume, busy.mirrorId);
+	await busy.host.runner.emit({ type: "session_shutdown" });
+	const recovered = await revive(busy.manager);
+	const rotated = (await followUp(recovered, recovered.history)).resume;
+	assert.ok(rotated);
+	assert.notEqual(rotated, busy.mirrorId, "a session closed mid-turn is not resumed in place: its writer may still be flushing");
+	assert.match(readFileSync(sessionPath(rotated, cwd), "utf8"), new RegExp(mirrorText), "its records up to that turn are kept");
+	await recovered.runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   a parked subagent resumes its Claude session on revive, once, and only while its history still matches");
 {
 	const { readdirSync } = await import("node:fs");
 	const binding = await bind();

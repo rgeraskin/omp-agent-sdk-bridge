@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { extendCleanSession, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
+import { branchSession, extendCleanSession, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
 import { verifyWrittenSession } from "../src/session-verify.ts";
 import { convertPiMessages } from "../src/convert.ts";
 
@@ -200,6 +200,114 @@ test("extendCleanSession keeps all parallel toolResults when a steer is interlea
 	assert.equal(steerRec.message.role, "user");
 	assert.equal(steerRec.message.content, "interleaved steer");
 	assert.equal(replyRec.message.role, "assistant");
+});
+
+const roundMessages = [
+	{ role: "user", content: "first question" },
+	{ role: "assistant", content: [{ type: "text", text: "first answer" }] },
+	{ role: "user", content: "current question" },
+	{ role: "assistant", content: [{ type: "text", text: "reading both" }, { type: "toolCall", id: "toolu_a", name: "read", arguments: {} }, { type: "toolCall", id: "toolu_b", name: "read", arguments: {} }] },
+	{ role: "toolResult", toolCallId: "toolu_a", content: [{ type: "text", text: "result a" }], isError: false },
+	{ role: "toolResult", toolCallId: "toolu_b", content: [{ type: "text", text: "result b" }], isError: false },
+];
+const resultRecords = [
+	{ ...base, type: "user", uuid: "s1", parentUuid: "a2", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "result a" }] } },
+	{ ...base, type: "user", uuid: "s2", parentUuid: "s1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_b", content: "result b" }] } },
+	{ ...base, type: "attachment", uuid: "a3", parentUuid: "s2", attachment: { type: "total_tokens_reminder", text: "AFTER THE RESULTS" } },
+];
+const lines = (records) => records.map((r) => JSON.stringify(r)).join("\n") + "\n";
+const importMessages = (session, tail) => session.importMessages(convertPiMessages(tail).anthropicMessages);
+const running = { sessionId: sid, cursor: 6, cleanCursor: 2, cleanBytes: Buffer.byteLength(ccText), toolRounds: [{ cursor: 4, end: 6, toolUseIds: ["toolu_a", "toolu_b"] }] };
+const branchRecords = (result) => {
+	const text = readFileSync(sessionPath(result.sessionId, cwd), "utf-8");
+	assert.ok(!text.includes(sid), "copied records carry the new id");
+	return text.trim().split("\n").map(JSON.parse);
+};
+
+test("a branch of a completed session copies CC's records through the final answer and leaves the source untouched", () => {
+	const later = lines(roundRecords.slice(0, 1));
+	const path = writeCc(later);
+	const messages = [...roundMessages.slice(0, 2)];
+	const result = branchSession({ sessionId: sid, cursor: 1, finalUuid: "r1" }, messages, cwd, importMessages);
+	assert.notEqual(result.sessionId, sid);
+	assert.equal(readFileSync(path, "utf-8"), ccText + later);
+	assert.deepEqual(branchRecords(result).map((r) => r.uuid), ["u1", "a1", "r1"], "the final answer CC wrote is not converted again");
+	assert.equal(result.convertedMessages, 0);
+});
+
+test("a final answer CC is still writing comes from OMP", () => {
+	const path = sessionPath(sid, cwd);
+	writeFileSync(path, ccText.trimEnd());
+	const clean = Buffer.byteLength(lines(ccRecords.slice(0, 2)));
+	const result = branchSession({ sessionId: sid, cursor: 1, cleanCursor: 1, cleanBytes: clean, finalUuid: "r1" }, roundMessages.slice(0, 2), cwd, importMessages);
+	const records = branchRecords(result);
+	assert.deepEqual(records.slice(0, 2).map((r) => r.uuid), ["u1", "a1"]);
+	assert.deepEqual(records.slice(2).map((r) => r.message.content), [[{ type: "text", text: "first answer" }]]);
+});
+
+test("a branch that fails to convert leaves no copy behind", () => {
+	const dir = dirname(writeCc());
+	const before = readdirSync(dir).sort();
+	assert.throws(() => branchSession({ sessionId: sid, cursor: 2, cleanCursor: 2, cleanBytes: Buffer.byteLength(ccText) }, roundMessages, cwd,
+		() => { throw new Error("convert"); }), /convert/);
+	assert.deepEqual(readdirSync(dir).sort(), before);
+});
+
+test("a branch of a running query keeps CC's results of the newest round and what CC added after them", () => {
+	const started = JSON.stringify({ type: "call-started", sessionId: sid, toolUseId: "toolu_next" }) + "\n";
+	const reply = started + JSON.stringify({ ...base, type: "assistant", uuid: "next", parentUuid: "a3", message: { role: "assistant", id: "msg_3", content: [{ type: "text", text: "half" }] } });
+	const later = { ...base, type: "attachment", uuid: "a4", parentUuid: "next", attachment: { type: "date", content: "AFTER THE REPLY" } };
+	const source = roundText + lines(resultRecords) + reply + "\n" + lines([later]);
+	const path = writeCc(source);
+	const result = branchSession(running, [...roundMessages, { role: "assistant", content: [{ type: "text", text: "half an ans" }] }], cwd, importMessages);
+	assert.equal(readFileSync(path, "utf-8"), ccText + source);
+	const records = branchRecords(result);
+	const kept = [...ccRecords, ...roundRecords, ...resultRecords].map((r) => r.uuid);
+	assert.deepEqual(records.slice(0, kept.length).map((r) => r.uuid), kept, "the running reply CC already wrote, and its started calls, stay out");
+	const rest = records.slice(kept.length);
+	assert.equal(rest.length, 1);
+	assert.equal(rest[0].parentUuid, "a3");
+	assert.deepEqual(rest[0].message.content, [{ type: "text", text: "half an ans" }], "OMP's streamed text follows");
+});
+
+test("a branch converts the newest round's results when CC has not written them all or a steer came with them", () => {
+	for (const [state, extra] of [
+		[running, lines(resultRecords.slice(0, 1))],
+		[{ ...running, toolRounds: [{ cursor: 4, toolUseIds: ["toolu_a", "toolu_b"] }] }, lines(resultRecords)],
+	]) {
+		writeCc(roundText + extra);
+		const records = branchRecords(branchSession(state, roundMessages, cwd, importMessages));
+		const kept = [...ccRecords, ...roundRecords.slice(0, 4)];
+		assert.deepEqual(records.slice(0, kept.length).map((r) => r.uuid), kept.map((r) => r.uuid));
+		const rest = records.slice(kept.length);
+		assert.equal(rest.length, 1);
+		assert.deepEqual(rest[0].message.content.map((b) => b.tool_use_id), ["toolu_a", "toolu_b"]);
+	}
+});
+
+test("a branch of a stopped query takes the results from OMP, not the ones the stop left in CC's records", () => {
+	const aborted = resultRecords.slice(0, 2).map((r) => ({ ...r, message: { ...r.message, content: [{ ...r.message.content[0], content: "Operation aborted" }] } }));
+	writeCc(roundText + lines(aborted) + JSON.stringify({ ...base, type: "user", uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
+	const records = branchRecords(branchSession({ ...running, needsRebuild: true }, roundMessages, cwd, importMessages));
+	assert.equal(records.at(-2).uuid, "t3");
+	assert.deepEqual(records.at(-1).message.content.map((b) => b.content), ["result a", "result b"]);
+});
+
+test("a branch stops before user input CC wrote after the results", () => {
+	writeCc(roundText + lines(resultRecords.slice(0, 2)) + JSON.stringify({ ...base, type: "user", uuid: "late", message: { role: "user", content: "a steer" } }) + "\n");
+	assert.equal(branchRecords(branchSession(running, roundMessages, cwd, importMessages)).at(-1).uuid, "s2");
+});
+
+test("a fresh session branches from its first tool round, and not before one", () => {
+	const text = lines(roundRecords.slice(0, 4)) + lines(resultRecords);
+	const path = sessionPath(sid, cwd);
+	writeFileSync(path, text);
+	const fresh = { sessionId: sid, cursor: 4, cleanCursor: 0, cleanBytes: 0 };
+	const messages = roundMessages.slice(2);
+	assert.equal(branchSession(fresh, messages, cwd, importMessages), undefined);
+	const result = branchSession({ ...fresh, toolRounds: [{ cursor: 2, end: 4, toolUseIds: ["toolu_a", "toolu_b"] }] }, messages, cwd, importMessages);
+	assert.deepEqual(branchRecords(result).map((r) => r.uuid), ["u2", "t1", "t2", "t3", "s1", "s2", "a3"]);
+	assert.equal(branchSession({ ...fresh, cleanBytes: undefined, cleanCursor: undefined }, messages, cwd, importMessages), undefined, "a rewritten history has no clean prefix");
 });
 
 test("verifyWrittenSession skips metadata records without sessionId and handles 0-record files", () => {

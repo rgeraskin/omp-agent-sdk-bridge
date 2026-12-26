@@ -17,7 +17,7 @@ import { getAgentDir, parseStreamingJsonThrottled, VERSION as OMP_VERSION } from
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
+import { branchSession as _branchSession, extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -1167,6 +1167,8 @@ function syncSharedSession(
 	// Where the prompt sent with this resume starts. A provider turn sends the whole
 	// trailing run of user input; AskClaude appends exactly one delegated prompt.
 	promptStart = trailingPromptStart(messages, true),
+	// The conversation a side request carries. Its own mirror starts as a copy of this one.
+	branchSource?: SessionState,
 ): SyncResult {
 	const slot = sessionSlot(key);
 	const last = messages[messages.length - 1];
@@ -1241,6 +1243,14 @@ function syncSharedSession(
 		return { sessionId: forkSource.sessionId, path: "fork", fork: true, forkAt: forkSource.finalUuid };
 	}
 
+	// BRANCH path: a side request's first turn. Unlike FORK it also works while the main
+	// query runs, takes messages Claude Code hasn't written, and leaves a mirror that
+	// follow-ups can resume.
+	if (!replaceActiveQuery && !slot.s && branchSource && branchSource.cwd === cwd) {
+		const branched = branchMainSession(slot, branchSource, priorMessages, cwd, history, customToolNameToSdk, modelId);
+		if (branched) return branched;
+	}
+
 	// REBUILD path
 	// A closing SDK process may still append to the old mirror.
 	if (priorMessages.length === 0) {
@@ -1286,6 +1296,50 @@ function syncSharedSession(
 	return { sessionId: session.sessionId, path: "rebuild" };
 }
 
+/** Converts the messages after the records a session keeps, honoring history rewrites marked before them. */
+function tailImporter(priorMessages: Context["messages"], customToolNameToSdk?: Map<string, string>, modelId?: string) {
+	return (session: Session, tail: Context["messages"], answeredResults: Context["messages"] = []): void => {
+		if (!tail.length) return;
+		let rewriteAt = -Infinity;
+		const tailSet = new Set<unknown>(tail);
+		for (const msg of priorMessages) {
+			if (tailSet.has(msg)) continue;
+			const marker = thinkingRewriteAt(msg);
+			if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
+		}
+		for (const msg of answeredResults) {
+			const marker = thinkingRewriteAt(msg);
+			if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
+		}
+		convertAndImportMessages(session, tail, customToolNameToSdk, modelId, rewriteAt);
+	};
+}
+
+/** BRANCH path wrapper: see session-extend.ts. Falls back to a rebuild on any failure. */
+function branchMainSession(
+	slot: { s: SessionState | null },
+	main: SessionState,
+	priorMessages: Context["messages"],
+	cwd: string,
+	history: readonly string[],
+	customToolNameToSdk?: Map<string, string>,
+	modelId?: string,
+): SyncResult | undefined {
+	if (priorMessages.length < main.cursor || !historyMatches(main.history, history, main.cursor)) return undefined;
+	try {
+		const answered = main.completed && !main.needsRebuild && priorMessages.length > main.cursor && replyMatches(main.finalAssistant, history[main.cursor]);
+		const result = _branchSession({ ...main, finalUuid: answered ? main.finalUuid : undefined }, priorMessages, cwd, tailImporter(priorMessages, customToolNameToSdk, modelId));
+		if (!result) return undefined;
+		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
+		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
+		debug(`syncResult: path=fork sessionId=${result.sessionId.slice(0, 8)} from=${main.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs`);
+		return { sessionId: result.sessionId, path: "fork" };
+	} catch {
+		debug("branchMainSession failed, falling back to a full rebuild");
+		return undefined;
+	}
+}
+
 /** EXTEND path wrapper: see session-extend.ts. Falls back to a rebuild on any failure. */
 function extendCleanSession(
 	slot: { s: SessionState | null },
@@ -1299,21 +1353,7 @@ function extendCleanSession(
 	const state = slot.s;
 	if (!state) return undefined;
 	try {
-		const result = _extendCleanSession(state, priorMessages, cwd, (session, tail, answeredResults = []) => {
-			if (!tail.length) return;
-			let rewriteAt = -Infinity;
-			const tailSet = new Set<unknown>(tail);
-			for (const msg of priorMessages) {
-				if (tailSet.has(msg)) continue;
-				const marker = thinkingRewriteAt(msg);
-				if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
-			}
-			for (const msg of answeredResults) {
-				const marker = thinkingRewriteAt(msg);
-				if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
-			}
-			convertAndImportMessages(session, tail, customToolNameToSdk, modelId, rewriteAt);
-		});
+		const result = _extendCleanSession(state, priorMessages, cwd, tailImporter(priorMessages, customToolNameToSdk, modelId));
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
@@ -1359,7 +1399,8 @@ function recordToolRound(slot: SessionSlot, queryCtx: QueryContext, messages: Co
 	while (cursor > 0 && messages[cursor - 1].role !== "assistant") cursor--;
 	const toolUseIds = results.map((r) => r.toolCallId).filter((id): id is string => Boolean(id));
 	if (cursor <= state.cleanCursor || toolUseIds.length === 0) return;
-	slot.s = { ...state, toolRounds: [...(state.toolRounds ?? []), { cursor, toolUseIds }] };
+	const end = messages.slice(cursor).every((m) => m.role === "toolResult") ? messages.length : undefined;
+	slot.s = { ...state, toolRounds: [...(state.toolRounds ?? []), { cursor, toolUseIds, end }] };
 }
 
 // @internal
@@ -2512,7 +2553,12 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const runtime = runtimeForModel(model, owner.provider);
 	const cliModel = runtime.cliModelId;
 	const thinking = planThinking(model, options ?? {});
-	const cwd = options?.cwd ?? process.cwd();
+	const parentMirror = sideRequest ? owner.sessions.get(parentSessionId) : undefined;
+	// Its mirror is marked only once the stopped child ends.
+	const parentStopped = sideRequest && [...activeQueryContexts].some((active) =>
+		active.sessionKey === parentSessionId && (active.aborted || active.extraUsageBlocked));
+	// OMP sends no cwd with a side request; it belongs to the main conversation's directory.
+	const cwd = options?.cwd ?? parentMirror?.cwd ?? process.cwd();
 	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
 	const forward = forwardSettings(providerSettings.forward);
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
@@ -2694,7 +2740,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		env = childEnv(runtime, maxTokens);
 		if (persistent) {
 			const prior = snapshot ? withoutSignedThinking(context.messages, snapshot.unsignedFrom) : context.messages;
-			syncResult = syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
+			syncResult = syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource,
+				undefined, parentMirror && parentStopped ? { ...parentMirror, needsRebuild: true } : parentMirror);
 		} else {
 			if (trailingPromptStart(context.messages) !== 0 || lastMsgRole !== "user") {
 				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
@@ -2791,7 +2838,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	};
 	if (freshSessionId) {
 		const previous = slot.s;
-		slot.s = { sessionId: freshSessionId, cursor: 0, cwd, history };
+		slot.s = { sessionId: freshSessionId, cursor: 0, cwd, history, cleanBytes: 0, cleanCursor: 0 };
 		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
 	}
 	const epoch = owner.epoch;
@@ -2828,8 +2875,18 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let retired = false;
 	let mirrorId = freshSessionId ?? resumeSessionId;
 	queryCtx.mirrorSessionId = mirrorId;
-	if (dispatch) await dispatch();
-	const started = startQuery({ prompt: promptStream.stream, options: queryOptions });
+	let started: ReturnType<typeof startQuery>;
+	try {
+		if (dispatch) await dispatch();
+		started = startQuery({ prompt: promptStream.stream, options: queryOptions });
+	} catch (error) {
+		// No query took ownership of a temporary mirror, so teardown never runs for it.
+		if (persistent && ephemeral && mirrorId) {
+			if (slot.s?.sessionId === mirrorId) slot.s = null;
+			removeMirror(mirrorId, cwd);
+		}
+		throw error;
+	}
 	const { sdkQuery, ready } = started;
 	let turnSignal: AbortSignal | undefined;
 	queryCtx.activeQuery = sdkQuery;

@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep the running Claude Code session when a tool call follows a model switch, instead of rebuilding it for the tool result.
 - When Claude Code retries a refused request on another model, price each refused request by its own refusal category, in conversations and one-shot calls. 0.11.10 could leave out a billed refusal, or count a placeholder output token for a refusal that wrote nothing and so charge one that is free. The placeholder also no longer appears in the ledger. README now names the case that still can't be priced, a switch made by the API within one response, and says which refused attempts get a ledger row.
 - Keep the running Claude Code session when a reply contains redacted thinking. Its tool results were reported to Claude as interrupted and sent again in a new session, and in an unsaved OMP session the turn failed.
+- Let OMP's side requests (idle recaps, prompt suggestions, subagent completion probes, the first question of a `/btw`) reuse the main conversation's prompt cache instead of writing it all again. Their session now starts as a copy of Claude Code's own records for the main conversation, also while the main turn is running. It is still rebuilt from OMP's history when no matching records are available. The main session is only read.
+- In a saved session, run side requests in the directory of the main conversation's Claude session, when it has one. OMP doesn't send a directory with them, so the bridge used the one of the OMP process.
 
 ## [0.11.10] - 2026-12-25
 

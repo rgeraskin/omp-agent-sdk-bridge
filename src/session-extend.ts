@@ -5,7 +5,7 @@
 // whole conversation had to be written to the prompt cache again.
 
 import { randomUUID } from "crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "fs";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, type Session } from "cc-session-io";
 import { getEnvValue } from "./child-env.js";
@@ -42,16 +42,23 @@ export function sessionFileBytes(sessionId: string, cwd: string): number | undef
 
 /** Whether Claude Code's session file already holds the transcript entry `uuid`. */
 export function sessionFileHasEntry(sessionId: string, cwd: string, uuid: string): boolean {
-	let text: string;
 	try {
-		text = readFileSync(sessionPath(sessionId, cwd), "utf8");
+		return entryEnd(readFileSync(sessionPath(sessionId, cwd)), uuid) !== undefined;
 	} catch {
 		return false;
 	}
-	return text.split("\n").some((line) => {
-		if (!line.includes(uuid)) return false;
-		try { return JSON.parse(line).uuid === uuid; } catch { return false; }
-	});
+}
+
+/** The byte offset past the complete line that holds the transcript entry `uuid`. */
+function entryEnd(data: Buffer, uuid: string): number | undefined {
+	for (let at = data.indexOf(uuid); at >= 0; at = data.indexOf(uuid, at + 1)) {
+		const lineEnd = data.indexOf(0x0a, at);
+		if (lineEnd < 0) return undefined;
+		try {
+			if (JSON.parse(data.toString("utf-8", data.lastIndexOf(0x0a, at) + 1, lineEnd)).uuid === uuid) return lineEnd + 1;
+		} catch { /* not a record */ }
+	}
+	return undefined;
 }
 
 /** A tool round of a running query, in OMP's messages and in Claude Code's records. */
@@ -59,6 +66,8 @@ export interface ToolRound {
 	/** OMP messages through the assistant message whose tool calls the round answered. */
 	cursor: number;
 	toolUseIds: readonly string[];
+	/** OMP messages through the round's results. Unset when a steer came with them. */
+	end?: number;
 }
 
 /**
@@ -86,6 +95,32 @@ export function latestRoundOnDisk(data: Buffer, from: number, rounds: readonly T
 		if (ends.length > 0 && ends.every((end) => end !== undefined)) return { round: rounds[i], bytes: Math.max(...ends) };
 	}
 	return undefined;
+}
+
+/**
+ * The byte offset past the results of a tool round and the attachments Claude Code added
+ * after them, searching from the end of the round's tool_use records. Stops before the
+ * next reply or other user input, and leaves out bookkeeping after the last of them: a
+ * call-started record of the reply being written makes a resume report that call as
+ * interrupted. Undefined until every result is written.
+ */
+function roundResultsEnd(data: Buffer, from: number, toolUseIds: readonly string[]): number | undefined {
+	const missing = new Set(toolUseIds);
+	let start = from;
+	let end = from;
+	for (let lineEnd = data.indexOf(0x0a, start); lineEnd >= 0; lineEnd = data.indexOf(0x0a, start)) {
+		let record: { type?: string; message?: { content?: unknown } };
+		try { record = JSON.parse(data.toString("utf-8", start, lineEnd)); } catch { break; }
+		if (record.type === "assistant") break;
+		if (record.type === "user") {
+			const content = record.message?.content;
+			if (!Array.isArray(content) || !content.every((b) => b?.type === "tool_result" && missing.has(b.tool_use_id))) break;
+			for (const b of content) missing.delete(b.tool_use_id);
+		}
+		start = lineEnd + 1;
+		if (record.type === "user" || record.type === "attachment") end = start;
+	}
+	return missing.size === 0 ? end : undefined;
 }
 
 function toolUseIdsIn(line: string): string[] {
@@ -154,19 +189,76 @@ export function extendCleanSession<M extends { role?: string }>(
 		const rounds = (state.toolRounds ?? []).filter((r) => r.cursor > cleanCursor && r.cursor <= priorMessages.length && priorMessages[r.cursor - 1]?.role === "assistant");
 		const latest = latestRoundOnDisk(file, state.cleanBytes, rounds);
 		tail = priorMessages.slice(latest?.round.cursor ?? cleanCursor);
-		const bytes = file.subarray(0, latest?.bytes ?? state.cleanBytes);
-		const end = bytes.lastIndexOf(0x0a);
-		if (end < 0) return undefined;
 		targetId = state.forceRotate ? randomUUID() : state.sessionId;
-		const lines = bytes.subarray(0, end).toString("utf-8").split("\n").filter(Boolean).map((line) => {
-			const record = JSON.parse(line) as Record<string, unknown>;
-			if ("sessionId" in record) record.sessionId = targetId;
-			return JSON.stringify(record);
-		});
-		writeMirror(sessionPath(targetId, cwd), lines.join("\n") + "\n", state.forceRotate ? "wx" : "w");
+		if (!writeRecords(file.subarray(0, latest?.bytes ?? state.cleanBytes), targetId, cwd, state.forceRotate ? "wx" : "w")) return undefined;
 	} else {
 		return undefined;
 	}
+	return appendTail(targetId, tail, cwd, importTail);
+}
+
+/**
+ * Start another conversation from this one: copy Claude Code's records under a new id and
+ * convert only OMP's messages after them. The source file is only read, so its query may
+ * still be running. `finalUuid` is the entry of the final assistant message at `cursor`,
+ * when OMP's history has it. Undefined when there are no records to keep; the caller then
+ * rebuilds from OMP's history.
+ */
+export function branchSession<M extends { role?: string }>(
+	state: CleanState & { finalUuid?: string },
+	priorMessages: readonly M[],
+	cwd: string,
+	importTail: (session: Session, messages: M[], answeredResults?: M[]) => void,
+): Extended | undefined {
+	const { cleanBytes, cleanCursor } = state;
+	const file = readFileSync(sessionPath(state.sessionId, cwd));
+	let bytes = state.finalUuid === undefined ? undefined : entryEnd(file, state.finalUuid);
+	let cursor = state.cursor + 1;
+	if (bytes === undefined) {
+		if (cleanBytes === undefined || cleanCursor === undefined || cleanCursor > priorMessages.length) return undefined;
+		const rounds = (state.toolRounds ?? []).filter((r) => r.cursor > cleanCursor && r.cursor <= priorMessages.length);
+		const latest = latestRoundOnDisk(file, cleanBytes, rounds);
+		bytes = latest?.bytes ?? cleanBytes;
+		cursor = latest?.round.cursor ?? cleanCursor;
+		// A stopped query's results on disk can be the bridge's own "Operation aborted".
+		if (!state.needsRebuild && latest?.round.end !== undefined && latest.round.end <= priorMessages.length) {
+			const resultsEnd = roundResultsEnd(file, bytes, latest.round.toolUseIds);
+			if (resultsEnd !== undefined) {
+				bytes = resultsEnd;
+				cursor = latest.round.end;
+			}
+		}
+	}
+	const targetId = randomUUID();
+	try {
+		if (!writeRecords(file.subarray(0, bytes), targetId, cwd, "wx")) return undefined;
+		return appendTail(targetId, priorMessages.slice(cursor), cwd, importTail);
+	} catch (error) {
+		rmSync(sessionPath(targetId, cwd), { force: true });
+		throw error;
+	}
+}
+
+/** Write the complete lines of `bytes` as `targetId`'s session file. False when there are none. */
+function writeRecords(bytes: Buffer, targetId: string, cwd: string, flag: "w" | "wx"): boolean {
+	const end = bytes.lastIndexOf(0x0a);
+	if (end < 0) return false;
+	const lines = bytes.subarray(0, end).toString("utf-8").split("\n").filter(Boolean).map((line) => {
+		const record = JSON.parse(line) as Record<string, unknown>;
+		if ("sessionId" in record) record.sessionId = targetId;
+		return JSON.stringify(record);
+	});
+	writeMirror(sessionPath(targetId, cwd), lines.join("\n") + "\n", flag);
+	return true;
+}
+
+/** Convert OMP's messages after the records already in `targetId`'s file. */
+function appendTail<M extends { role?: string }>(
+	targetId: string,
+	tail: M[],
+	cwd: string,
+	importTail: (session: Session, messages: M[], answeredResults?: M[]) => void,
+): Extended {
 	const session = openSession({ sessionId: targetId, projectPath: cwd, claudeDir: getEnvValue(process.env, "CLAUDE_CONFIG_DIR") });
 	const keptRecords = session.records.length;
 	// A clean point taken at a tool round ends on Claude Code's tool_use records. Collect

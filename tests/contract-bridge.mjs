@@ -2230,6 +2230,148 @@ console.log("ok   an abort cancels a cache hold immediately");
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
 
+// Recaps, prompt suggestions, completion probes and first /btw questions carry the main
+// conversation. Their mirror starts as a copy of Claude Code's own records for it, so they
+// read the main prompt cache; the main mirror is only read.
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const mainKey = "omp-side-main";
+	const user = (text, timestamp) => ({ role: "user", content: [{ type: "text", text }], timestamp });
+	const sideNote = { role: "developer", content: [{ type: "text", text: "side question" }], timestamp: 90 };
+	const line = (record) => JSON.stringify(record) + "\n";
+	let sideKeys = 0;
+	const side = async (history, key = `${mainKey}:side:${++sideKeys}`, parent = mainKey) => {
+		let text;
+		messages = async function* () {
+			const { resume } = queries.at(-1).options;
+			text = resume && readFileSync(sessionPath(resume, cwd), "utf-8");
+			yield assistant("aside"); yield success("aside");
+		};
+		const answer = await registered.streamSimple(model, { ...context, messages: [...history, sideNote, user("aside?", 91)] },
+			{ sessionId: key, parentSessionId: parent }).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		await new Promise(setImmediate);
+		return { options: queries.at(-1).options, text };
+	};
+	const checkCopy = ({ options, text }, label) => {
+		const main = __test.getSharedSession(mainKey);
+		assert.ok(options.resume && options.resume !== main.sessionId, `${label}: resumes its own mirror`);
+		assert.match(text, /CC ENVIRONMENT/, `${label}: keeps the records only Claude Code has`);
+		assert.ok(!text.includes(main.sessionId), `${label}: under its own ID`);
+		assert.equal(options.cwd, cwd, `${label}: runs in the main conversation's directory, which OMP doesn't send`);
+	};
+
+	// A first turn that is still running its second tool round.
+	const release = Promise.withResolvers();
+	const finalUuid = "00000000-0000-4000-8000-00000000f1a2";
+	messages = async function* () {
+		yield toolRequest("toolu_side_1");
+		await release.promise;
+		yield { ...assistant("main answer"), uuid: finalUuid };
+		yield success("main answer");
+	};
+	const question = [user("main question", 1)];
+	const call = await registered.streamSimple(model, { ...context, messages: question }, { sessionId: mainKey, cwd }).result();
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const mainId = __test.getSharedSession(mainKey).sessionId;
+	const file = sessionPath(mainId, cwd);
+	mkdirSync(dirname(file), { recursive: true });
+	const base = { sessionId: mainId, cwd, isSidechain: false, userType: "external", version: "2.1.358" };
+	writeFileSync(file, line({ ...base, type: "user", uuid: "m1", parentUuid: null, message: { role: "user", content: "main question" } }) +
+		line({ ...base, type: "attachment", uuid: "m2", parentUuid: "m1", attachment: { type: "environment", text: "CC ENVIRONMENT" } }) +
+		line({ ...base, type: "assistant", uuid: "m3", parentUuid: "m2", message: { role: "assistant", id: "msg_m", content: [{ type: "tool_use", id: "toolu_side_1", name: "mcp__custom-tools__read", input: {} }] } }));
+	const round = [...question, call, toolResult("toolu_side_1", "file body")];
+	const finished = registered.streamSimple(model, { ...context, messages: round }, { sessionId: mainKey, cwd }).result();
+	await new Promise(setImmediate);
+	const mid = await side(round);
+	checkCopy(mid, "mid-turn");
+	assert.ok(mid.options.hooks?.PreToolUse, "tools stay denied");
+	assert.match(mid.text, /file body/, "a result Claude Code has not written yet comes from OMP");
+	assert.equal(existsSync(sessionPath(mid.options.resume, cwd)), false, "a one-off copy is dropped");
+
+	release.resolve();
+	const answer = await finished;
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	await new Promise(setImmediate);
+	const settled = [...round, answer];
+	const early = await side(settled);
+	checkCopy(early, "before Claude Code has written the final answer");
+	assert.match(early.text, /file body[\s\S]*main answer/, "what Claude Code has not written comes from OMP");
+
+	appendFileSync(file, line({ ...base, type: "user", uuid: "m4", parentUuid: "m3", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_side_1", content: "file body" }] } }) +
+		line({ ...base, type: "assistant", uuid: finalUuid, parentUuid: "m4", message: { role: "assistant", id: "msg_n", content: [{ type: "text", text: "main answer" }] } }));
+	const bytes = readFileSync(file, "utf-8");
+	const state = __test.getSharedSession(mainKey);
+	const after = await side(settled);
+	checkCopy(after, "after the turn");
+	assert.equal(after.text, bytes.replaceAll(mainId, after.options.resume), "the copy is Claude Code's transcript, nothing converted");
+
+	const btwKey = `${mainKey}:side:conversation:btw:copy:0`;
+	const btw = await side(settled, btwKey);
+	checkCopy(btw, "/btw");
+	const copy = btw.options.resume;
+	assert.equal(__test.getSharedSession(btwKey).sessionId, copy, "/btw keeps its copy for follow-ups");
+	const followUp = await side([...settled, sideNote, user("aside?", 91),
+		{ role: "assistant", content: [{ type: "text", text: "aside" }], stopReason: "stop", timestamp: 92 }], btwKey);
+	assert.equal(followUp.options.resume, copy, "the follow-up resumes the copy");
+	checkCopy(followUp, "/btw follow-up");
+
+	const other = await side([user("a rewritten question", 1), ...settled.slice(1)]);
+	assert.doesNotMatch(other.text, /CC ENVIRONMENT|"main question"/, "a history that differs from the main mirror is rebuilt");
+	assert.match(other.text, /a rewritten question/);
+
+	assert.equal(__test.getSharedSession(mainKey), state, "the main mirror state is untouched");
+	assert.equal(readFileSync(file, "utf-8"), bytes, "the main transcript is never written");
+	await run([assistant("next"), success("next")], { ...context, messages: [...settled, user("next?", 95)] }, { sessionId: mainKey, cwd });
+	assert.equal(queries.at(-1).options.resume, mainId, "the main conversation resumes its own mirror afterwards");
+
+	// OMP drops redacted thinking from its copy of the reply. A first turn without tools has
+	// no earlier point to copy from, so a reply that doesn't match rebuilds everything.
+	const redactedKey = "omp-side-redacted";
+	const redactedUuid = "00000000-0000-4000-8000-00000000f1a3";
+	const opaque = { type: "redacted_thinking", data: "b3BhcXVl" };
+	const sent = await run([{ type: "assistant", uuid: redactedUuid, message: { content: [opaque, { type: "text", text: "main answer" }] } }, success("main answer")],
+		{ ...context, messages: question }, { sessionId: redactedKey, cwd });
+	const stored = { ...sent, content: sent.content.filter((block) => block.type !== "redactedThinking") };
+	assert.equal(stored.content.length, sent.content.length - 1, "the bridge's reply has the block");
+	const redactedId = __test.getSharedSession(redactedKey).sessionId;
+	const redactedBase = { ...base, sessionId: redactedId };
+	const transcript = line({ ...redactedBase, type: "user", uuid: "r1", parentUuid: null, message: { role: "user", content: "main question" } }) +
+		line({ ...redactedBase, type: "attachment", uuid: "r2", parentUuid: "r1", attachment: { type: "environment", text: "CC ENVIRONMENT" } }) +
+		line({ ...redactedBase, type: "assistant", uuid: "r3", parentUuid: "r2", message: { role: "assistant", id: "msg_r", content: [opaque] } }) +
+		line({ ...redactedBase, type: "assistant", uuid: redactedUuid, parentUuid: "r3", message: { role: "assistant", id: "msg_r", content: [{ type: "text", text: "main answer" }] } });
+	writeFileSync(sessionPath(redactedId, cwd), transcript);
+	const dropped = await side([...question, stored], `${redactedKey}:side:1`, redactedKey);
+	assert.equal(dropped.text, transcript.replaceAll(redactedId, dropped.options.resume), "a reply OMP keeps without its redacted thinking is still copied");
+	const edited = await side([...question, { ...stored, content: [{ type: "text", text: "edited" }] }], `${redactedKey}:side:2`, redactedKey);
+	assert.match(edited.text, /edited/);
+	assert.doesNotMatch(edited.text, /CC ENVIRONMENT|main answer/, "a reply edited in OMP is not");
+
+	// Stopping a query answers its waiting tools with the bridge's own text, which Claude
+	// Code can record as the result. OMP's result wins, from the moment of the abort.
+	const stoppedKey = "omp-side-stopped";
+	const child = Promise.withResolvers();
+	messages = async function* () { yield toolRequest("toolu_side_1"); await child.promise; };
+	const stoppedCall = await registered.streamSimple(model, { ...context, messages: question }, { sessionId: stoppedKey, cwd }).result();
+	const stoppedId = __test.getSharedSession(stoppedKey).sessionId;
+	const stoppedRound = [...question, stoppedCall, toolResult("toolu_side_1", "file body")];
+	const abort = new AbortController();
+	const aborted = registered.streamSimple(model, { ...context, messages: stoppedRound }, { sessionId: stoppedKey, cwd, signal: abort.signal }).result();
+	await new Promise(setImmediate);
+	writeFileSync(sessionPath(stoppedId, cwd), bytes.split("\n").slice(0, 4).join("\n").replaceAll(mainId, stoppedId).replace("file body", "Operation aborted") + "\n");
+	abort.abort();
+	for (const label of ["while the aborted child still runs", "after it ended"]) {
+		const { text } = await side(stoppedRound, `${stoppedKey}:side:${label.length}`, stoppedKey);
+		assert.match(text, /CC ENVIRONMENT[\s\S]*file body/, label);
+		assert.doesNotMatch(text, /Operation aborted/, label);
+		child.resolve();
+		assert.equal((await aborted).stopReason, "aborted");
+		await new Promise(setImmediate);
+	}
+}
+console.log("ok   side requests start from a copy of the main mirror, during and after a turn, and leave it untouched");
+
 // OMP's Auto-Learn capture runs on a copy of the main conversation under a new
 // session ID, with the main session as its promptCacheKey. It forks the main
 // mirror instead of rebuilding one, and the fork is dropped when it finishes.
@@ -2267,8 +2409,6 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	await capture("capture-2", [...mainHistory, reply("a different answer", 9)]);
 	assert.notEqual(queries.at(-1).options.forkSession, true, "a history that differs from the main mirror is rebuilt");
 	assert.notEqual(queries.at(-1).options.resume, main.sessionId);
-	await capture(`${mainKey}:side:x`, captured, { parentSessionId: mainKey });
-	assert.notEqual(queries.at(-1).options.forkSession, true, "side requests never fork");
 }
 console.log("ok   Auto-Learn captures fork the main mirror when their history matches it, and drop the fork afterwards");
 
@@ -3490,6 +3630,28 @@ if (btwReads) {
 	assert.equal(current.closed, true, "a session switch releases a waiting side child");
 }
 if (btwReads) console.log("ok   cancellation, replacement and session changes release parked aside queries");
+
+// A one-off side request refused before Claude Code starts has no query to clean up after it.
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const { runner, options } = await hostBinding(await bind(), SessionManager.create(agentDir, join(agentDir, "journal-refused-aside")));
+	const dir = dirname(sessionPath("any", options.cwd));
+	const history = { ...context, messages: [...answeredHistory("main question"), { role: "user", content: "aside?", timestamp: 3 }] };
+	const ask = (onPayload) => run([assistant("aside"), success("aside")], history,
+		{ ...options, sessionId: `${options.sessionId}:side:one-off`, parentSessionId: options.sessionId, onPayload });
+	const mirrors = () => readdirSync(dir).sort();
+	assert.equal((await ask(options.onPayload)).stopReason, "stop", "the first request binds the session");
+	const before = mirrors();
+	const started = queries.length;
+	let written;
+	const refused = await ask(async (...args) => { await options.onPayload(...args); written = mirrors().length; throw new Error("refused"); });
+	assert.match(refused.errorMessage, /refused/);
+	assert.equal(queries.length, started);
+	assert.equal(written, before.length + 1, "the mirror exists before dispatch");
+	assert.deepEqual(mirrors(), before, "a refused side request leaves no mirror");
+	await runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   a side request refused before dispatch leaves no mirror");
 
 {
 	const { z } = await import("zod");

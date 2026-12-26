@@ -237,6 +237,8 @@ for (const marker of ["⁂", "§"]) test(`a subagent's own prompt block is forwa
 		[head, sub, block1],
 		[head, block1, sub, `${marker} Role\nA user-authored example`],
 		[head, block1, sub, `${marker} Role\n${marker} Coop\n${marker} Completion\nSee the guide`],
+		[head, block1, sub, `${marker} Role\n\n${marker} Coop\n\n${marker} Completion\nSee the guide`],
+		[head, block1, sub, `${marker} Role\n\n${marker} Coop\nnotes\n\n${marker} Completion\n`],
 		[head, block1, sub.replaceAll("\n", "\r\n")],
 	]) {
 		const sub = blocks.find((block) => block.includes("contract reviewer"));
@@ -246,6 +248,45 @@ for (const marker of ["⁂", "§"]) test(`a subagent's own prompt block is forwa
 		assert.equal(append, sub, "no forward switch turns the subagent's instructions off");
 		assert.ok(composeAppend(parts).endsWith(`APPEND TEXT\n\n${sub}`));
 		assert.doesNotMatch(composeAppend(parts), /trusted coding assistant|Tool Policy|harness stuff|harness critical/);
+	}
+});
+
+for (const marker of ["⁂", "§"]) test(`a subagent prompt without a project block is still projected (${marker})`, () => {
+	const sub = subagentBlock(marker);
+	const blocks = [promptBlock(marker), sub, "EXTENSION NOTE"];
+	assert.ok(isAgentPrompt(blocks));
+	const append = composeAppend(extractOmpPromptParts(blocks));
+	assert.match(append, /- demo: Demo/);
+	assert.ok(append.endsWith(`\n\n${sub}`));
+	assert.doesNotMatch(append, /trusted coding assistant|Tool Policy|harness stuff|EXTENSION NOTE/);
+	assert.deepEqual(droppedPromptBlocks(blocks), ["#2 other (14 chars)"]);
+});
+
+test("without a project block, only OMP's harness followed by a complete subagent block is an agent prompt", () => {
+	const sub = subagentBlock("⁂");
+	for (const prompt of [
+		undefined, [], "You are a summarizer.", sub, [sub], [block0], [block0, "EXTENSION NOTE"],
+		[block0, "⁂ Role\nquoted by the user"],
+		["custom system prompt", sub, "Do not edit files"],
+	]) assert.ok(!isAgentPrompt(prompt));
+});
+
+test("a subagent whose agent definition is empty still gets the rest of its block", () => {
+	const sub = subagentBlock("⁂").replace("You are the contract reviewer.\n\n⁂ Context\nSHARED CONTEXT: stay read-only.\n", "");
+	assert.match(sub, /^⁂ Role\n\n⁂ Coop\n/);
+	assert.equal(extractOmpPromptParts([block0, block1, sub]).subagentPrompt, sub);
+});
+
+test("section headings quoted inside a subagent's block do not hide it", () => {
+	for (const eol of ["\n", "\r\n"]) for (const quote of [
+		"⁂ Coop\n\n⁂ Completion\n", "⁂ Coop\n⁂ Completion\n", "⁂ Coop\n", "⁂ Completion\n", "⁂ Completion\n\n⁂ Coop\n",
+		"```\n⁂ Role\n\n⁂ Coop\n\n⁂ Completion\n```", "⁂ Coop\nquoted\n\n⁂ Completion\nquoted",
+	]) for (const sub of [
+		subagentBlock("⁂").replace("stay read-only.", `stay read-only.\n\n${quote}`),
+		`${subagentBlock("⁂")}\n\n${quote}`,
+	].map((text) => text.replaceAll("\n", eol))) {
+		assert.equal(extractOmpPromptParts([block0, block1, sub]).subagentPrompt, sub, JSON.stringify(quote));
+		assert.ok(isAgentPrompt([block0, sub]));
 	}
 });
 

@@ -760,6 +760,25 @@ console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr"
 	assert.doesNotMatch(readFileSync(debugPath, "utf8").slice(logged), /PRIVATE/);
 }
 console.log("ok   a subagent block reaches the SDK; ignored blocks are logged on fresh and continued turns, without their text");
+const projectlessSubagent = "⁂ Role\nfixture agent\n\n⁂ Coop\nfixture\n\n⁂ Completion\nfixture result";
+const projectlessPrompt = [
+	"You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: fixture skill\n\n⁂ Tool Policy\nharness stuff",
+	projectlessSubagent, "PRIVATE EXTENSION LINE",
+];
+function assertProjectlessProjection() {
+	const { options } = queries.at(-1);
+	assert.notEqual(options.persistSession, false, "not a one-shot call");
+	assert.ok(options.mcpServers?.["custom-tools"], "the subagent keeps its tools");
+	assert.match(options.systemPrompt.append, /^# Skills & Rules\n[\s\S]*- audit: fixture skill/);
+	assert.ok(options.systemPrompt.append.endsWith(`\n\n${projectlessSubagent}`));
+	assert.doesNotMatch(options.systemPrompt.append, /trusted coding assistant|harness stuff|PRIVATE/);
+}
+{
+	const reply = await run([success("projectless reply")], { ...context, systemPrompt: projectlessPrompt }, { sessionId: "projectless", cwd: agentDir });
+	assert.equal(reply.content[0]?.text, "projectless reply");
+	assertProjectlessProjection();
+}
+console.log("ok   a subagent prompt without a project block keeps its tools and projection when no session prompt is bound");
 
 {
 	const { sessionPath } = await import("../src/session-extend.ts");
@@ -1611,6 +1630,7 @@ console.log("ok   first provider hooks report the requested model without borrow
 	for (const [kind, text] of [
 		["customSystemPrompt", "# Personality\nCLI prompt: keep this exact fixture\n⁂ Runtime\n# Skills & Rules\nOrdinary custom text"],
 		["systemPrompt", "SDK fixed prompt: keep this exact fixture"],
+		["systemPrompt", ["SDK fixed prompt: keep every block", projectlessSubagent, "Do not edit files"]],
 	]) {
 		const { session } = await createAgentSession({
 			cwd, agentDir: cwd, model, modelRegistry: registry, authStorage: auth, [kind]: text,
@@ -1626,13 +1646,38 @@ console.log("ok   first provider hooks report the requested model without borrow
 			await session.prompt("fixture conversation");
 			assert.equal(queries.length, before + 1);
 			const sdk = queries.at(-1).options;
-			assert.equal(sdk.systemPrompt.append.split(text).length, 2, "custom text is forwarded verbatim once");
+			assert.equal(sdk.systemPrompt.append.split([text].flat().join("\n\n")).length, 2, "custom text is forwarded verbatim once");
 			assert.equal(sdk.plugins, undefined, "the custom head is not an output style");
 			const tools = await withToolClient(sdk.mcpServers["custom-tools"], (client) => client.listTools());
 			assert.ok(tools.tools.some((tool) => tool.name === "read"));
 		} finally {
 			await session.dispose();
 		}
+	}
+	// A subagent session (the task tool adds the block this way) whose hook removes the project block.
+	const dropProject = (pi) => pi.on("before_agent_start", ({ systemPrompt }) => ({
+		systemPrompt: [...systemPrompt.filter((block) => !block.startsWith("<project-context>")), "PRIVATE EXTENSION LINE"],
+	}));
+	const { session } = await createAgentSession({
+		cwd, agentDir: cwd, model, modelRegistry: registry, authStorage: auth,
+		systemPrompt: (blocks) => [...blocks, projectlessSubagent],
+		skills: [{ name: "audit", description: "fixture skill", filePath: join(cwd, "audit", "SKILL.md"), baseDir: join(cwd, "audit"), source: "user" }],
+		sessionManager: SessionManager.create(cwd, join(agentDir, "journal-projectless")),
+		settings: Settings.isolated({ "secrets.enabled": false }),
+		preloadedPreparedExtensions: [...prepared, { path: "fixture-drop-project", resolvedPath: "fixture-drop-project", factory: dropProject, error: null }],
+		disableExtensionDiscovery: true, cacheWarming: "off",
+		deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
+	});
+	try {
+		await initializeExtensions(session, { reportSendError: (_, error) => { throw error; }, reportRuntimeError: (error) => { throw error; } });
+		messages = [success("projectless subagent")];
+		const before = queries.length;
+		await session.prompt("fixture task");
+		assert.equal(queries.length, before + 1);
+		assert.ok(!session.systemPrompt.some((block) => block.startsWith("<project-context>")), "the hook removed the project block");
+		assertProjectlessProjection();
+	} finally {
+		await session.dispose();
 	}
 	await run([success("utility path")], summaryContext);
 	assert.equal(queries.at(-1).options.systemPrompt, "Summarize the input.");

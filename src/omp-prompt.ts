@@ -60,20 +60,20 @@ function projectBlockIndex(blocks: readonly string[]): number {
 }
 
 /**
- * The sections OMP always renders for a subagent, in order. Role alone could be an
- * extension's own text, and so could a bare list of the headings: each needs text
- * before the next. Not one regex, which backtracks on repeated headings.
+ * Role, then Coop directly followed by Completion, as OMP always renders them. Role alone
+ * could be an extension's own text, and so could a bare list of the headings, so Coop and
+ * Completion need text. Role may be empty, as for an agent file without a body. Any such
+ * pair will do: the agent definition or shared context can quote the headings.
  */
 function isSubagentBlock(block: string): boolean {
 	const role = /^([§⁂]) Role\r?\n/.exec(block);
 	if (!role) return false;
-	let rest = block.slice(role[0].length);
-	for (const section of ["Coop", "Completion"]) {
-		const heading = new RegExp(`\\n${role[1]} ${section}\\r?\\n`).exec(rest);
-		if (!heading) return false;
-		rest = rest.slice(heading.index + heading[0].length);
+	// Text before the first heading, then heading name and text in turn.
+	const parts = block.slice(role[0].length).split(new RegExp(`\\n${role[1]} (Coop|Completion)\\r?\\n`));
+	for (let i = 1; i + 3 < parts.length; i += 2) {
+		if (parts[i] === "Coop" && parts[i + 1].trim() && parts[i + 2] === "Completion" && parts[i + 3].trim()) return true;
 	}
-	return true;
+	return false;
 }
 
 /**
@@ -227,8 +227,12 @@ export function composeAppend(parts: OmpPromptParts, opts: ProjectionOptions = {
 	return sections.length ? sections.join("\n\n") : undefined;
 }
 
-/** True when the prompt is OMP's main agent prompt rather than a one-off (summary, title…). */
+/**
+ * True when the prompt is OMP's main agent or subagent prompt rather than a one-off
+ * (summary, title…). A hook can remove a subagent's project block, so OMP's harness with the
+ * subagent block counts too. A custom prompt does not: projecting it would drop its other blocks.
+ */
 export function isAgentPrompt(systemPrompt: string[] | string | undefined): boolean {
 	const blocks = Array.isArray(systemPrompt) ? systemPrompt : systemPrompt ? [systemPrompt] : [];
-	return projectBlockIndex(blocks) !== -1;
+	return projectBlockIndex(blocks) !== -1 || (subagentBlockIndex(blocks) !== -1 && isHarnessBlock(blocks[0]));
 }

@@ -2162,6 +2162,28 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	await run([assistant("next"), success("next")], { ...context, messages: [...settled, user("next?", 95)] }, { sessionId: mainKey, cwd });
 	assert.equal(queries.at(-1).options.resume, mainId, "the main conversation resumes its own mirror afterwards");
 
+	// OMP drops redacted thinking from its copy of the reply. A first turn without tools has
+	// no earlier point to copy from, so a reply that doesn't match rebuilds everything.
+	const redactedKey = "omp-side-redacted";
+	const redactedUuid = "00000000-0000-4000-8000-00000000f1a3";
+	const opaque = { type: "redacted_thinking", data: "b3BhcXVl" };
+	const sent = await run([{ type: "assistant", uuid: redactedUuid, message: { content: [opaque, { type: "text", text: "main answer" }] } }, success("main answer")],
+		{ ...context, messages: question }, { sessionId: redactedKey, cwd });
+	const stored = { ...sent, content: sent.content.filter((block) => block.type !== "redactedThinking") };
+	assert.equal(stored.content.length, sent.content.length - 1, "the bridge's reply has the block");
+	const redactedId = __test.getSharedSession(redactedKey).sessionId;
+	const redactedBase = { ...base, sessionId: redactedId };
+	const transcript = line({ ...redactedBase, type: "user", uuid: "r1", parentUuid: null, message: { role: "user", content: "main question" } }) +
+		line({ ...redactedBase, type: "attachment", uuid: "r2", parentUuid: "r1", attachment: { type: "environment", text: "CC ENVIRONMENT" } }) +
+		line({ ...redactedBase, type: "assistant", uuid: "r3", parentUuid: "r2", message: { role: "assistant", id: "msg_r", content: [opaque] } }) +
+		line({ ...redactedBase, type: "assistant", uuid: redactedUuid, parentUuid: "r3", message: { role: "assistant", id: "msg_r", content: [{ type: "text", text: "main answer" }] } });
+	writeFileSync(sessionPath(redactedId, cwd), transcript);
+	const dropped = await side([...question, stored], `${redactedKey}:side:1`, redactedKey);
+	assert.equal(dropped.text, transcript.replaceAll(redactedId, dropped.options.resume), "a reply OMP keeps without its redacted thinking is still copied");
+	const edited = await side([...question, { ...stored, content: [{ type: "text", text: "edited" }] }], `${redactedKey}:side:2`, redactedKey);
+	assert.match(edited.text, /edited/);
+	assert.doesNotMatch(edited.text, /CC ENVIRONMENT|main answer/, "a reply edited in OMP is not");
+
 	// Stopping a query answers its waiting tools with the bridge's own text, which Claude
 	// Code can record as the result. OMP's result wins, from the moment of the abort.
 	const stoppedKey = "omp-side-stopped";

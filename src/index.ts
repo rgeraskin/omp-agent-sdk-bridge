@@ -1325,7 +1325,7 @@ function branchMainSession(
 ): SyncResult | undefined {
 	if (priorMessages.length < main.cursor || !historyMatches(main.history, history, main.cursor)) return undefined;
 	try {
-		const answered = main.completed && !main.needsRebuild && priorMessages.length > main.cursor && history[main.cursor] === main.finalAssistant;
+		const answered = main.completed && !main.needsRebuild && priorMessages.length > main.cursor && replyMatches(main.finalAssistant, history[main.cursor]);
 		const result = _branchSession({ ...main, finalUuid: answered ? main.finalUuid : undefined }, priorMessages, cwd, tailImporter(priorMessages, customToolNameToSdk, modelId));
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);

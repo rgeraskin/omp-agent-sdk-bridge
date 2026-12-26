@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { QueryMeter, detectMiss, formatReport, parseLedger, summarizeLedger } from "../src/usage-ledger.ts";
+import { refreshKeptEntry, QueryMeter, detectMiss, formatReport, parseLedger, summarizeLedger } from "../src/usage-ledger.ts";
 
 const FP = { system: "s1", tools: "t1", thinking: "k1" };
 const prev = (over = {}) => ({ endedAt: 1_000_000, prompt: 100_000, model: "claude-opus-5-5", fingerprint: FP, ...over });
@@ -165,4 +165,14 @@ test("malformed ledger entries, prototype/unknown kinds, and missing token field
 	const report = formatReport(s, 24, "fixture.jsonl").join("\n");
 	assert.match(report, /future-kind\s+1 turn/);
 	assert.doesNotMatch(report, /NaN/);
+});
+
+test("a refresh keeps the entry alive when it read the prompt, whatever it wrote after it", () => {
+	const kept = (cacheRead, cacheWrite) => refreshKeptEntry(prev(), { cacheRead, cacheWrite });
+	assert.equal(kept(100_000, 0), true);
+	assert.equal(kept(99_900, 300), true, "the first fork of a tool wait writes its own prompt");
+	assert.equal(kept(99_998, 3_200), true, "and the reply with the tool call, which can be long");
+	assert.equal(kept(50_000, 0), false, "part of the prompt was not read");
+	assert.equal(kept(90_000, 12_000), false, "a partial hit wrote the rest again");
+	assert.equal(kept(0, 100_000), false);
 });

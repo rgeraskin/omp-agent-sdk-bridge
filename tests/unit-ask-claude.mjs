@@ -6,9 +6,11 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const READ_ONLY = new Set(["read", "find", "grep", "glob", "ast_grep", "web_search"]);
 
+// Windows CI checkout writes CRLF, which the patterns below don't expect.
+const readText = (file) => readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+
 function frontmatter(file) {
-	// Windows CI checkout writes CRLF, which would hide the frontmatter.
-	const text = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+	const text = readText(file);
 	const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
 	assert.ok(match, `${file} has frontmatter`);
 	const fields = {};
@@ -66,7 +68,7 @@ test("the three agents differ only in their family and its version", () => {
 });
 
 test("the README's perCallModelAllow example lists exactly the agents' models", () => {
-	const readme = readFileSync(`${root}/README.md`, "utf8");
+	const readme = readText(`${root}/README.md`);
 	const block = /perCallModelAllow:[^\n]*\n((?:\s+- .+\n)+)/.exec(readme);
 	assert.ok(block, "README has a perCallModelAllow example");
 	const listed = block[1].trim().split("\n").map((line) => line.trim().replace(/^- /, ""));

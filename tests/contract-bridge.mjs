@@ -3451,6 +3451,31 @@ if (!ompWarmsBridge) {
 		assert.equal(pendingAbort.cancelled, true, "an abort cancels the pending refresh at once");
 		await quietAfter(pendingAbort, "an aborted tool wait is not refreshed");
 
+		// OMP closes a subagent in the middle of a tool call. This one was messaged again before,
+		// so a settled close keeps its refresh; the interrupted query must not.
+		const waiter = { kind: "sub", id: "Reviver", name: "reviver", depth: 1, parentId: "Main" };
+		const closing = await toolHost("closed", "idle", waiter);
+		const reopen = async () => {
+			const host = await hostBinding(await bind(), closing.manager, waiter);
+			runners.push(host.runner);
+			return host;
+		};
+		const settledClose = async (host) => {
+			await turn(host.options, 1_000_000, providerFor(host.binding));
+			await host.runner.emit({ type: "session_shutdown" });
+		};
+		await settledClose(closing);
+		await settledClose(await reopen());
+		assert.equal(slots.at(-1).cancelled, false, "a settled close of the revived subagent keeps its refresh");
+		const reopened = await reopen();
+		const interrupted = await park(reopened, "toolu_closed");
+		const pendingClose = slots.at(-1);
+		assert.equal(pendingClose.cancelled, false, "its next tool wait arms a refresh");
+		await reopened.runner.emit({ type: "session_shutdown" });
+		assert.equal(interrupted.query.closed, true);
+		assert.equal(pendingClose.cancelled, true, "closing a subagent in a tool wait cancels its pending refresh");
+		await quietAfter(pendingClose, "a queued callback cannot refresh after the close");
+
 		const disabled = await toolHost("off", "off");
 		await park(disabled, "toolu_off");
 		await quietAfter(slots.at(-1), "cache warming off covers tool waits");

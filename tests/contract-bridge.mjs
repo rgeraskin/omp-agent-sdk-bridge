@@ -3224,8 +3224,7 @@ if (!ompWarmsBridge) {
 		await settle(() => queries.length === lateBefore + 1);
 
 		// A conversation blocked in a tool call is refreshed too: its next request is certain to come.
-		const toolHost = async (name, cacheWarming, identity) => {
-			const manager = SessionManager.create(agentDir, join(agentDir, `journal-tool-wait-${name}`));
+		const toolHost = async (name, cacheWarming, identity, manager = SessionManager.create(agentDir, join(agentDir, `journal-tool-wait-${name}`))) => {
 			const host = await hostBinding(await bind(), manager, identity, Settings.isolated({ "secrets.enabled": false, "providers.cacheWarming": cacheWarming }));
 			Object.assign(host, { manager, busy: false, model: priced });
 			host.runner.initialize({}, { isIdle: () => !host.busy, getModel: () => host.model, getSystemPrompt: () => context.systemPrompt });
@@ -3455,11 +3454,7 @@ if (!ompWarmsBridge) {
 		// so a settled close keeps its refresh; the interrupted query must not.
 		const waiter = { kind: "sub", id: "Reviver", name: "reviver", depth: 1, parentId: "Main" };
 		const closing = await toolHost("closed", "idle", waiter);
-		const reopen = async () => {
-			const host = await hostBinding(await bind(), closing.manager, waiter);
-			runners.push(host.runner);
-			return host;
-		};
+		const reopen = () => toolHost("closed", "idle", waiter, closing.manager);
 		const settledClose = async (host) => {
 			await turn(host.options, 1_000_000, providerFor(host.binding));
 			await host.runner.emit({ type: "session_shutdown" });
@@ -3475,6 +3470,25 @@ if (!ompWarmsBridge) {
 		assert.equal(interrupted.query.closed, true);
 		assert.equal(pendingClose.cancelled, true, "closing a subagent in a tool wait cancels its pending refresh");
 		await quietAfter(pendingClose, "a queued callback cannot refresh after the close");
+
+		// The close can also come while a refresh is running, on a first run and after a revive.
+		const starter = { kind: "sub", id: "Starter", name: "starter", depth: 1, parentId: "Main" };
+		for (const [name, host] of [["first-run", await toolHost("refreshing", "idle", starter)], ["revived", await reopen()]]) {
+			const wait = await park(host, `toolu_refreshing_${name}`);
+			let started = false;
+			messages = async function* (closed) { yield warmUsage; started = true; await closed; };
+			armed = slots.length;
+			slots.at(-1).fire();
+			await settle(() => started);
+			const running = queries.at(-1);
+			assert.notEqual(running, wait.query);
+			assert.equal(running.closed, false);
+			await host.runner.emit({ type: "session_shutdown" });
+			assert.equal(running.closed, true, `${name}: closing a subagent closes its running refresh`);
+			assert.equal(wait.query.closed, true, `${name}: and its waiting query`);
+			await new Promise((resolve) => schedule(resolve, 50));
+			assert.equal(slots.length, armed, `${name}: a refresh cut by the close arms no other`);
+		}
 
 		const disabled = await toolHost("off", "off");
 		await park(disabled, "toolu_off");

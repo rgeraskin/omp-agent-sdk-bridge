@@ -4050,6 +4050,16 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 		event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: json } }),
 		...(stop ? [event({ type: "content_block_stop", index })] : []),
 	];
+	const signed = (index) => [
+		event({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "", signature: "" } }),
+		event({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: "Plan." } }),
+		event({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: "c2lnbmVk" } }),
+		event({ type: "content_block_stop", index }),
+	];
+	const redacted = (index) => [
+		event({ type: "content_block_start", index, content_block: { type: "redacted_thinking", data: "b3BhcXVl" } }),
+		event({ type: "content_block_stop", index }),
+	];
 	const reply = (id, blocks, stop) => [
 		event({ type: "message_start", message: { id, usage: { input_tokens: 5 } } }), ...blocks,
 		event({ type: "message_delta", delta: { stop_reason: stop }, usage: { output_tokens: 32 } }),
@@ -4084,6 +4094,12 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 		["a cut call without its stop frame", call(0, "toolu_cut", '{"path":"bi', false)],
 		["a finished call", call(0, "toolu_cut", '{"path":"big"}')],
 		["a finished call, then a cut one", [...call(0, "toolu_whole", '{"path":"big"}'), ...call(1, "toolu_cut", '{"path":"bi')]],
+		// OMP drops redacted thinking from the reply it sends back.
+		["redacted thinking, then a cut call", [...redacted(0), ...call(1, "toolu_cut", '{"path":"bi')]],
+		["signed and redacted thinking, then a cut call", [...signed(0), ...redacted(1), ...call(2, "toolu_cut", '{"path":"bi')]],
+		// The connection broke inside a call, and Claude Code's retry hit the limit.
+		["a broken attempt, then a cut call", [...text(0, "One."), ...call(1, "toolu_lost", '{"path":"lo', false),
+			event({ type: "message_start", message: { id: "retry", usage: { input_tokens: 5 } } }), ...text(0, "Two."), ...call(1, "toolu_cut", '{"path":"bi')]],
 	]) await cappedSession(async (session, ran, started) => {
 		let guidance, small, withdrawn;
 		const finished = label.startsWith("a finished call");
@@ -4122,6 +4138,7 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 		if (finished) assert.equal(withdrawn.isError, true, `${label}: the waiting handler is released`);
 		assert.equal(guidance.match(/hit its output token limit/g)?.length, 1, `${label}: OMP's advice arrives once`);
 		assert.ok(!JSON.stringify(session.messages).includes("unwatched"), label);
+		assert.ok(!JSON.stringify(session.messages).includes("toolu_lost"), `${label}: the broken attempt's call is withdrawn`);
 		await session.prompt("And now?");
 		assert.equal(last(session).content[0]?.text, "Still here.", `${label}: ${last(session).errorMessage}`);
 		assert.equal(started().length, 1, `${label}: one Claude conversation throughout`);

@@ -145,7 +145,9 @@ test("a rollback keeps CC's records through the newest tool round it has written
 });
 
 test("after an abort at a tool round, CC's records for the round are kept and OMP's results answer them", () => {
-	writeCc(roundText + JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
+	// The rollback keeps a started call: unlike a side request's copy, it follows the run that made it.
+	const started = { type: "call-started", sessionId: sid, toolUseId: "toolu_a" };
+	writeCc(lines([...roundRecords.slice(0, 3), started, ...roundRecords.slice(3)]) + JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
 	const messages = [
 		{ role: "user", content: "first question" },
 		{ role: "assistant", content: [{ type: "text", text: "first answer" }] },
@@ -159,9 +161,10 @@ test("after an abort at a tool round, CC's records for the round are kept and OM
 		sessionId: sid, cursor: 6, cleanCursor: 2, cleanBytes: Buffer.byteLength(ccText), needsRebuild: true, forceRotate: true,
 		toolRounds: [{ cursor: 4, toolUseIds: ["toolu_a", "toolu_b"] }, { cursor: 7, toolUseIds: ["toolu_unwritten"] }],
 	}, messages, cwd, (session, tail) => session.importMessages(convertPiMessages(tail).anthropicMessages));
-	assert.equal(result.keptRecords, ccRecords.length + 4);
+	assert.equal(result.keptRecords, ccRecords.length + 5);
 	const records = readFileSync(sessionPath(result.sessionId, cwd), "utf-8").trim().split("\n").map(JSON.parse);
-	assert.deepEqual(records.slice(0, result.keptRecords).map((r) => r.uuid), [...ccRecords, ...roundRecords.slice(0, 4)].map((r) => r.uuid));
+	assert.deepEqual(records.slice(0, result.keptRecords).map((r) => r.uuid ?? r.type),
+		[...ccRecords, ...roundRecords.slice(0, 3), started, roundRecords[3]].map((r) => r.uuid ?? r.type));
 	const [answer, ...rest] = records.slice(result.keptRecords);
 	assert.equal(answer.parentUuid, "t3");
 	assert.deepEqual(answer.message.content.map((b) => [b.tool_use_id, b.content, Boolean(b.is_error)]), [["toolu_a", "result a", false], ["toolu_b", "aborted", true]]);
@@ -268,6 +271,22 @@ test("a branch of a running query keeps CC's results of the newest round and wha
 	assert.equal(rest.length, 1);
 	assert.equal(rest[0].parentUuid, "a3");
 	assert.deepEqual(rest[0].message.content, [{ type: "text", text: "half an ans" }], "OMP's streamed text follows");
+});
+
+// Claude Code writes call-started at once and queues other records, so the next
+// reply's one can precede this round's results and the attachments after them.
+test("a branch leaves out a started call of the next reply wherever CC wrote it", () => {
+	const started = { type: "call-started", sessionId: sid, toolUseId: "toolu_next" };
+	for (const [name, source] of [
+		["before the round's records", [started, ...roundRecords, ...resultRecords]],
+		["before the first result", [...roundRecords, started, ...resultRecords]],
+		["between the results", [...roundRecords, resultRecords[0], started, ...resultRecords.slice(1)]],
+		["before the attachments after them", [...roundRecords, ...resultRecords.slice(0, 2), started, resultRecords[2]]],
+	]) {
+		writeCc(lines(source));
+		const records = branchRecords(branchSession(running, roundMessages, cwd, importMessages));
+		assert.deepEqual(records.map((r) => r.uuid ?? r.type), [...ccRecords, ...roundRecords, ...resultRecords].map((r) => r.uuid), `started ${name}`);
+	}
 });
 
 test("a branch converts the newest round's results when CC has not written them all or a steer came with them", () => {

@@ -101,9 +101,8 @@ export function latestRoundOnDisk(data: Buffer, from: number, rounds: readonly T
 /**
  * The byte offset past the results of a tool round and the attachments Claude Code added
  * after them, searching from the end of the round's tool_use records. Stops before the
- * next reply or other user input, and leaves out bookkeeping after the last of them: a
- * call-started record of the reply being written makes a resume report that call as
- * interrupted. Undefined until every result is written.
+ * next reply or other user input, and leaves out bookkeeping after the last of them.
+ * Undefined until every result is written.
  */
 function roundResultsEnd(data: Buffer, from: number, toolUseIds: readonly string[]): number | undefined {
 	const missing = new Set(toolUseIds);
@@ -232,7 +231,10 @@ export function branchSession<M extends { role?: string }>(
 	}
 	const targetId = randomUUID();
 	try {
-		if (!writeRecords(file.subarray(0, bytes), targetId, cwd, "wx")) return undefined;
+		// The copy runs none of the source's calls. Claude Code writes call-started ahead of its queued
+		// records, so the next reply's one can sit anywhere in these bytes, and a resume of the
+		// copy would report that call as interrupted.
+		if (!writeRecords(file.subarray(0, bytes), targetId, cwd, "wx", "call-started")) return undefined;
 		return appendTail(targetId, priorMessages.slice(cursor), cwd, importTail);
 	} catch (error) {
 		rmSync(sessionPath(targetId, cwd), { force: true });
@@ -240,14 +242,15 @@ export function branchSession<M extends { role?: string }>(
 	}
 }
 
-/** Write the complete lines of `bytes` as `targetId`'s session file. False when there are none. */
-function writeRecords(bytes: Buffer, targetId: string, cwd: string, flag: "w" | "wx"): boolean {
+/** Write the complete lines of `bytes`, except records of type `omit`, as `targetId`'s session file. False when there are none. */
+function writeRecords(bytes: Buffer, targetId: string, cwd: string, flag: "w" | "wx", omit?: string): boolean {
 	const end = bytes.lastIndexOf(0x0a);
 	if (end < 0) return false;
-	const lines = bytes.subarray(0, end).toString("utf-8").split("\n").filter(Boolean).map((line) => {
+	const lines = bytes.subarray(0, end).toString("utf-8").split("\n").filter(Boolean).flatMap((line) => {
 		const record = JSON.parse(line) as Record<string, unknown>;
+		if (omit !== undefined && record.type === omit) return [];
 		if ("sessionId" in record) record.sessionId = targetId;
-		return JSON.stringify(record);
+		return [JSON.stringify(record)];
 	});
 	writeMirror(sessionPath(targetId, cwd), lines.join("\n") + "\n", flag);
 	return true;

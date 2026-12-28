@@ -5904,4 +5904,193 @@ console.log("ok   a saved large output stays readable after the session moves to
 }
 console.log("ok   only the bridge's own earlier directories are removed, once no conversation may point there");
 
+// Claude Code retries a refused request on another model: the user is warned, once per turn.
+{
+	const shown = [];
+	const ui = { notify: (message, level) => shown.push([message, level]) };
+	const fallback = (extra) => ({ type: "system", subtype: "model_refusal_fallback", trigger: "refusal", direction: "retry", scope: "session",
+		original_model: "claude-fable-5-2", fallback_model: "claude-opus-5-5", api_refusal_category: "cyber", request_id: null,
+		content: "REFUSED PROMPT TEXT", api_refusal_explanation: "REFUSED ANSWER TEXT", ...extra });
+	const notice = (category = " (cyber)") =>
+		[`Claude bridge: claude-fable-5-2 refused a request${category}. Claude Code retried it on claude-opus-5-5.`, "warning"];
+	const answer = (...events) => [...(events.length ? events : [fallback()]), assistant("done"), success("done")];
+	const host = async (name, { manager = SessionManager.create(agentDir, join(agentDir, `journal-refusal-${name}`)), identity } = {}) => {
+		const binding = await bind();
+		const { options } = await hostBinding(binding, manager, identity);
+		// The tool resolves the Hide Secrets policy by the session manager it was started with.
+		const askCtx = { ...askContext, sessionManager: manager, ui, ...(identity ? { agent: identity } : {}) };
+		await startBinding(binding, { ...askCtx, model });
+		const provider = providerFor(binding);
+		/** One provider call; `shown` holds its warnings. */
+		const send = async (batch, ctx = context, extra = {}) => {
+			shown.length = 0;
+			const result = await run(batch, ctx, { ...options, ...extra }, provider);
+			assert.equal(result.stopReason, "stop", result.errorMessage);
+		};
+		const delegate = async (...events) => {
+			shown.length = 0;
+			messages = answer(...events);
+			const result = await binding.extensions[0].tools.get("AskClaude").definition
+				.execute("refusal", { prompt: "check", isolated: true }, undefined, undefined, askCtx);
+			assert.equal(result.content[0].text, "done");
+		};
+		return { binding, options, provider, send, delegate };
+	};
+
+	const main = await host("main");
+	await main.send(answer());
+	assert.deepEqual(shown, [notice()], "a retried refusal is shown");
+	await main.send(answer(fallback(), fallback()));
+	assert.deepEqual(shown, [notice()], "once per turn, and again in the next one");
+	await main.send(answer(fallback({ api_refusal_category: null })));
+	assert.deepEqual(shown, [notice("")], "no category, no parentheses");
+	await main.send(answer(fallback({ original_model: "claude-fable-5-2[1m]", fallback_model: "claude-opus-5-5[1m]", scope: undefined })));
+	assert.deepEqual(shown, [notice()], "no Claude Code window suffix; an older Claude Code sends no scope");
+	await main.send(answer(fallback({ scope: "local" })));
+	assert.deepEqual(shown, [], "Claude Code's own side questions and subagents");
+	for (const direction of ["revert", "sticky"]) {
+		await main.send(answer(fallback({ direction })));
+		assert.deepEqual(shown, [], `${direction} is not a retry`);
+	}
+	await main.send(answer({ type: "assistant", message: { content: [{ type: "fallback", from: { model: "claude-fable-5-2" }, to: { model: "claude-opus-5-5" } }] } }));
+	assert.deepEqual(shown, [], "only Claude Code's model_refusal_fallback message warns");
+
+	await main.send(answer(), summaryContext);
+	assert.deepEqual(shown, [], "OMP service calls are silent");
+	await main.send(answer(), context, { parentSessionId: main.options.sessionId, sessionId: `${main.options.sessionId}:side:conversation:btw:refusal:0` });
+	assert.equal(queries.at(-1).options.maxTurns, undefined, "a side request is a provider query, not a one-shot");
+	assert.deepEqual(shown, [], "/btw is silent");
+	const capture = { role: "developer", attribution: "agent", timestamp: 1, content: [{ type: "text", text:
+		"Automated capture turn — not a user reply; user has not responded to your previous turn.\n" +
+		"Then stop. Do not run other tools, resume prior work, answer pending questions, or produce a continuation reply. Yield; wait for the user's next prompt." }] };
+	await main.send(answer(), { ...context, messages: [capture] });
+	assert.deepEqual(shown, [], "Auto-Learn captures are silent");
+
+	await main.delegate(fallback(), fallback());
+	assert.deepEqual(shown, [notice()], "AskClaude warns once");
+	await main.delegate(fallback({ scope: "local" }));
+	assert.deepEqual(shown, []);
+
+	// The turn goes on past a tool call, in the same query or in one that replaces it.
+	for (const [label, tools] of [["the same query", context.tools], ["a replacement query", [...context.tools, { ...context.tools[0], name: "extra" }]]]) {
+		shown.length = 0;
+		let release;
+		const gate = new Promise((resolve) => { release = resolve; });
+		let opened = 0;
+		messages = async function* () {
+			if (opened++) return yield* answer();
+			yield fallback();
+			yield toolRequest("toolu_refusal");
+			await gate;
+			yield* answer();
+		};
+		const call = await main.provider.streamSimple(model, context, main.options).result();
+		assert.equal(call.stopReason, "toolUse", call.errorMessage);
+		// A message the user sends while the tool runs is part of the same turn.
+		const steer = label === "the same query" ? [] : [{ role: "user", content: "steer", timestamp: 2 }];
+		const next = main.provider.streamSimple(model, { ...context, tools, messages: [...context.messages, call, toolResult("toolu_refusal", "read"), ...steer] }, main.options);
+		release();
+		assert.equal((await next.result()).stopReason, "stop");
+		await new Promise(setImmediate);
+		assert.equal(opened, label === "the same query" ? 1 : 2, label);
+		assert.deepEqual(shown, [notice()], `once per turn across tool rounds in ${label}`);
+	}
+
+	// The output limit cuts a call off and ends the query; OMP's answer to the call continues the turn.
+	const cutCall = responseFrames("cut", [callBlock("toolu_cut", { path: "big" }, "read")], "max_tokens");
+	shown.length = 0;
+	messages = [fallback(), ...cutCall];
+	const cut = await main.provider.streamSimple(model, context, main.options).result();
+	assert.equal(cut.stopReason, "length", cut.errorMessage);
+	await new Promise(setImmediate);
+	const answeredCut = [...context.messages, cut, toolResult("toolu_cut", "read")];
+	messages = answer();
+	const resumed = await main.provider.streamSimple(model, { ...context, messages: answeredCut }, main.options).result();
+	assert.equal(resumed.stopReason, "stop", resumed.errorMessage);
+	assert.deepEqual(shown, [notice()], "once per turn across an output-limit cut");
+
+	// Compaction during a tool round retires the waiting query before the results arrive.
+	shown.length = 0;
+	let started = queries.length;
+	messages = async function* (closed) {
+		if (queries.length > started + 1) return yield* answer();
+		yield fallback();
+		yield toolRequest("toolu_compacted");
+		await closed;
+	};
+	const before = await main.provider.streamSimple(model, context, main.options).result();
+	assert.equal(before.stopReason, "toolUse", before.errorMessage);
+	for (const handler of main.binding.extensions[0].handlers.get("session_compact")) {
+		await handler({ type: "session_compact", fromExtension: false }, main.askCtx);
+	}
+	const compacted = { role: "user", content: "summary", attribution: "agent", historyRewriteAt: 2, timestamp: 3 };
+	const after = await main.provider.streamSimple(model, { ...context, messages: [compacted, before, toolResult("toolu_compacted", "read")] }, main.options).result();
+	assert.equal(after.stopReason, "stop", after.errorMessage);
+	assert.equal(queries.length, started + 2, "compaction replaced the query");
+	assert.deepEqual(shown, [notice()], "once per turn across a compaction");
+
+	// Aborted while a tool ran: the next prompt can replace the query before it has closed.
+	shown.length = 0;
+	started = queries.length;
+	messages = async function* (closed) {
+		if (queries.length > started + 1) return yield* answer();
+		yield fallback();
+		yield toolRequest("toolu_aborted");
+		await closed;
+	};
+	const stop = new AbortController();
+	const interrupted = await main.provider.streamSimple(model, context, { ...main.options, signal: stop.signal }).result();
+	assert.equal(interrupted.stopReason, "toolUse", interrupted.errorMessage);
+	stop.abort();
+	const afterAbort = await main.provider.streamSimple(model, { ...context, tools: [...context.tools, { ...context.tools[0], name: "extra" }],
+		messages: [...context.messages, interrupted, toolResult("toolu_aborted", "read"), { role: "user", content: "next", timestamp: 2 }] }, main.options).result();
+	assert.equal(afterAbort.stopReason, "stop", afterAbort.errorMessage);
+	assert.deepEqual(shown, [notice(), notice()], "a prompt after an abort is a new turn, also when it replaces the query");
+
+	// Without a saved transcript one query serves several turns.
+	const unsaved = await host("unsaved", { manager: SessionManager.inMemory(agentDir) });
+	const unstarted = queries.length;
+	shown.length = 0;
+	messages = async function* (closed, input) {
+		yield* answer();
+		await input.next();
+		yield* answer();
+		await closed;
+	};
+	const first = await unsaved.provider.streamSimple(model, context, unsaved.options).result();
+	const second = await unsaved.provider.streamSimple(model, { ...context, messages: [...context.messages, first, { role: "user", content: "next", timestamp: 2 }] }, unsaved.options).result();
+	assert.equal(second.stopReason, "stop", second.errorMessage);
+	assert.equal(queries.length, unstarted + 1, "the follow-up reused the query");
+	assert.deepEqual(shown, [notice(), notice()], "each turn of a reused query is warned");
+
+	// OMP gives up after capped calls; the next prompt arrives together with the unanswered result.
+	const gaveUp = await host("gave-up", { manager: SessionManager.inMemory(agentDir) });
+	started = queries.length;
+	shown.length = 0;
+	messages = async function* (_, input) {
+		const child = queries.at(-1);
+		yield fallback();
+		yield* cutCall;
+		await child.interrupted.promise;
+		yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["[ede_diagnostic]"], stop_reason: "max_tokens", usage: { input_tokens: 5, output_tokens: 32 } };
+		await input.next();
+		yield* answer();
+	};
+	const capped = await gaveUp.provider.streamSimple(model, context, gaveUp.options).result();
+	assert.equal(capped.stopReason, "length", capped.errorMessage);
+	const prompted = await gaveUp.provider.streamSimple(model, { ...context, messages: [...context.messages, capped, toolResult("toolu_cut", "read"), { role: "user", content: "next", timestamp: 2 }] }, gaveUp.options).result();
+	assert.equal(prompted.stopReason, "stop", prompted.errorMessage);
+	assert.equal(queries.length, started + 1, "the follow-up reused the query");
+	assert.deepEqual(shown, [notice(), notice()], "a new prompt is a new turn, also with a capped call's result");
+
+	const sub = await host("sub", { identity: { kind: "sub", id: "Reviewer", name: "reviewer", depth: 1, parentId: "Main" } });
+	await sub.send(answer());
+	assert.deepEqual(shown, [], "OMP subagents have no interface");
+	await sub.delegate();
+	assert.deepEqual(shown, []);
+
+	assert.doesNotMatch(readFileSync(debugPath, "utf8"), /REFUSED (PROMPT|ANSWER) TEXT/, "the refusal's text stays out of the log");
+}
+console.log("ok   a retried refusal is shown once per turn, and not for local, service, side, capture or subagent calls");
+
 auth.close();

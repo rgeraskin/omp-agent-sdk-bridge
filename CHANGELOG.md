@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Show a warning when Claude Code retries a refused request on another model, naming both models and, if known, the refusal category. It appears at most once per turn, or per AskClaude call.
+
 ### Fixed
 - A side request such as `/btw`, asked while a turn is running, no longer reports a tool call that has only just started as interrupted.
 - Continue a subagent's Claude session when you message it after its first `yield`, instead of rebuilding it from OMP's history and writing most of it to the prompt cache again. A first turn stopped by Esc or a failure after answered tool calls now keeps Claude Code's records too.

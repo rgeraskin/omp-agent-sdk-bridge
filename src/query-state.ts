@@ -69,6 +69,8 @@ export class QueryContext {
 	deliveredToolIds?: readonly string[];
 	rateLimitStop?: SDKRateLimitInfo;
 	autoLearnCapture = false;
+	/** A refusal retried in this query is shown to the user. Not for OMP's side requests and captures. */
+	warnsRefusal = false;
 	toolsDisabled = false;
 	/** The SDK child must close without waiting for tool results or another prompt. */
 	terminalTurn = false;

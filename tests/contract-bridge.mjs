@@ -5715,7 +5715,8 @@ console.log("ok   a message after a yield continues Claude Code's records; a use
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const user = (content, timestamp) => ({ role: "user", content, timestamp });
 	const mirrorId = () => queries.at(-1).options.resume ?? queries.at(-1).options.sessionId;
-	const mirror = (id) => readFileSync(sessionPath(id, agentDir), "utf8");
+	// The records hold paths as JSON, which escapes the backslashes of a Windows path.
+	const pointsTo = (id, path) => readFileSync(sessionPath(id, agentDir), "utf8").includes(JSON.stringify(path).slice(1, -1));
 	const dir = (id) => sessionPath(id, agentDir).replace(/\.jsonl$/, "");
 	const send = async (history, opts) => {
 		messages = [success("ok")];
@@ -5767,18 +5768,18 @@ console.log("ok   a message after a yield continues Claude Code's records; a use
 		const second = mirrorId();
 		assert.notEqual(second, first);
 		assert.equal(existsSync(sessionPath(first, agentDir)), false, "the replaced session file goes");
-		assert.ok(mirror(second).includes(saved), "the kept records point to the saved output");
+		assert.ok(pointsTo(second, saved), "the kept records point to the saved output");
 		assert.equal(readFileSync(saved, "utf8"), "FULL OUTPUT", "the saved output is still readable");
 
 		// A /btw copy points there too. A rewritten history rebuilds each from OMP's full results.
 		const aside = [...history, user("aside?", 5)];
 		aside.push(await send(aside, side));
 		const copy = mirrorId();
-		assert.ok(mirror(copy).includes(saved));
+		assert.ok(pointsTo(copy, saved));
 		history[0] = user("read the big file, edited", 1);
 		history.push(user("after the edit", 6));
 		history.push(await send(history, options));
-		assert.ok(!mirror(mirrorId()).includes(saved));
+		assert.ok(!pointsTo(mirrorId(), saved));
 		assert.ok(existsSync(saved), "the /btw copy still points to it");
 		await send([user("read the big file, edited", 1), ...aside.slice(1), user("still there?", 7)], side);
 		assert.equal(existsSync(dir(first)), false, "gone once no records point there");

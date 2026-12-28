@@ -5834,6 +5834,22 @@ console.log("ok   a saved large output stays readable after the session moves to
 	};
 	const compacted = [...answeredHistory("summary of the work so far"), user("continue", 9)];
 
+	// A side request's copy lists the session it was taken from, which goes on under the same ID.
+	const live = { sessionId: "owned-live", cwd };
+	const current = [...answeredHistory("read the big file"), user("go on", 2)];
+	current.push(await send(current, live));
+	const liveId = mirrorId();
+	const liveOutput = save(liveId);
+	await send([...current, user("aside?", 3)], { ...live, sessionId: "owned-live:side:one", parentSessionId: live.sessionId });
+	const copyId = mirrorId();
+	assert.notEqual(copyId, liveId);
+	assert.equal(existsSync(sessionPath(copyId, cwd)), false, "the side request's copy is dropped");
+	assert.ok(existsSync(sessionPath(liveId, cwd)), "the live session file stays");
+	assert.equal(readFileSync(liveOutput, "utf8"), "FULL OUTPUT", "and so does its saved output");
+	current.push(user("and now?", 4));
+	await send(current, live);
+	assert.equal(mirrorId(), liveId, "the conversation goes on under the same ID");
+
 	// A subagent's saved output, and a directory the bridge never made: the main conversation only mentions them.
 	const child = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-owned-child")),
 		{ kind: "sub", id: "Owner", name: "reviewer", depth: 1, parentId: "Main" });

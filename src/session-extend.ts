@@ -178,7 +178,9 @@ export function extendCleanSession<M extends { role?: string }>(
 	if (state.completed && !state.needsRebuild) {
 		// CC already wrote the final assistant message that follows `cursor`.
 		if (tail[0]?.role === "assistant") tail = tail.slice(1);
-	} else if (state.cleanBytes !== undefined && state.cleanBytes > 0) {
+	// A first query starts with no clean bytes: only a tool round gives it something to keep,
+	// and without one writeRecords finds no line.
+	} else if (state.cleanBytes !== undefined) {
 		const cleanCursor = state.cleanCursor;
 		if (cleanCursor === undefined || !Number.isSafeInteger(cleanCursor) || cleanCursor < 0 || cleanCursor > priorMessages.length) return undefined;
 		const file = readFileSync(sessionPath(state.sessionId, cwd));

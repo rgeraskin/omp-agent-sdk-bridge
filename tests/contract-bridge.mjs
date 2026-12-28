@@ -5614,5 +5614,294 @@ console.log("ok   AskClaude ignores subagent stream_event stop/text and honors t
 	assert.deepEqual(sent(), [undefined, undefined], "Claude Code's fallbacks stay on by default");
 }
 console.log("ok   replies, one-shots and AskClaude are priced and ledgered by the model that served them; fallback switches reach every child");
+{
+	// OMP aborts the run after an accepted yield. The run is over, not interrupted: the next message
+	// continues Claude Code's records, the yield call included. A user's abort keeps them only
+	// through the last answered tool round.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const { TERMINAL_TOOL_RESULT_ABORT_REASON } = await import("@oh-my-pi/pi-agent-core/agent-loop");
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	const followUp = async (name, { reason, readFirst, aside, rewrite = (reply) => reply }) => {
+		const options = { sessionId: `stopped-${name}`, cwd: agentDir };
+		const [readId, lastId] = [`toolu_read_${name}`, `toolu_last_${name}`];
+		const history = [user("do the task", 1)];
+		const released = Promise.withResolvers();
+		messages = async function* (closed) {
+			if (readFirst) {
+				yield* responseFrames(`read-${name}`, [callBlock(readId)], "tool_use");
+				await released.promise;
+			}
+			yield* responseFrames(`last-${name}`, [callBlock(lastId)], "tool_use");
+			await closed;
+		};
+		const controller = new AbortController();
+		const step = () => registered.streamSimple(model, { ...context, messages: [...history] }, { ...options, signal: controller.signal }).result();
+		let reply = await step();
+		if (readFirst) {
+			history.push(reply, toolResult(readId, "NOTE BODY"));
+			const pending = step();
+			released.resolve();
+			reply = await pending;
+		}
+		assert.equal(reply.stopReason, "toolUse", reply.errorMessage);
+		const oldId = queries.at(-1).options.sessionId;
+		const attachment = (note) => ({ type: "attachment", attachment: { type: "date", content: note } });
+		const answered = (id, content) => ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] } });
+		const called = (id) => ({ type: "assistant", message: { role: "assistant", content: [callBlock(id)] } });
+		const records = [
+			{ type: "user", message: { role: "user", content: "do the task" } },
+			attachment("CC-ONLY START"),
+			...(readFirst ? [called(readId), answered(readId, "NOTE BODY"), attachment("CC-ONLY AFTER READ")] : []),
+			called(lastId),
+			answered(lastId, "Operation aborted"),
+		];
+		mkdirSync(dirname(sessionPath(oldId, agentDir)), { recursive: true });
+		writeFileSync(sessionPath(oldId, agentDir), records.map((r, i) => JSON.stringify({ sessionId: oldId, uuid: `${name}-${i}`,
+			parentUuid: i ? `${name}-${i - 1}` : null, timestamp: "2026-11-06T10:00:00.000Z", ...r })).join("\n") + "\n");
+		controller.abort(reason);
+		await new Promise(setImmediate);
+		if (aside) {
+			let copy;
+			messages = async function* () {
+				copy = readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8");
+				yield success("aside");
+			};
+			const other = { ...reply, stopReason: "stop", content: [{ type: "text", text: "ANOTHER REPLY" }] };
+			await registered.streamSimple(model, { ...context, messages: [...history, other, user("aside?", 4)] },
+				{ ...options, sessionId: `${options.sessionId}:side:one`, parentSessionId: options.sessionId }).result();
+			await new Promise(setImmediate);
+			return { copy, lastId };
+		}
+		history.push(rewrite(reply), toolResult(lastId, "SUBMITTED"), user("and now?", 4));
+		let text;
+		messages = async function* () {
+			text = readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8");
+			yield success("next answer");
+		};
+		const answer = await registered.streamSimple(model, { ...context, messages: history }, options).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		await new Promise(setImmediate);
+		assert.notEqual(queries.at(-1).options.resume, oldId, `${name}: the stopped process may still be writing the old file`);
+		const blocks = text.trim().split("\n").map(JSON.parse).flatMap((r) => Array.isArray(r.message?.content) ? r.message.content : []);
+		for (const id of readFirst ? [readId, lastId] : [lastId]) {
+			assert.equal(blocks.filter((b) => b.type === "tool_use" && b.id === id).length, 1, `${name}: one call for ${id}`);
+			const results = blocks.filter((b) => b.type === "tool_result" && b.tool_use_id === id);
+			assert.equal(results.length, 1, `${name}: one result for ${id}`);
+			assert.doesNotMatch(JSON.stringify(results[0].content), /Operation aborted/, `${name}: OMP's result`);
+		}
+		return text;
+	};
+	for (const readFirst of [false, true]) {
+		const text = await followUp(`yield-${readFirst}`, { reason: TERMINAL_TOOL_RESULT_ABORT_REASON, readFirst });
+		assert.match(text, /CC-ONLY START/, "the message after a yield continues the session");
+		if (readFirst) assert.match(text, /CC-ONLY AFTER READ/, "up to the yield call");
+	}
+	assert.doesNotMatch(await followUp("esc", { reason: "Interrupted by user", readFirst: false }), /CC-ONLY/,
+		"a user's abort does not keep an unanswered round");
+	const escaped = await followUp("esc-read", { reason: "Interrupted by user", readFirst: true });
+	assert.match(escaped, /CC-ONLY START/, "a first turn keeps its answered rounds too");
+	assert.doesNotMatch(escaped, /CC-ONLY AFTER READ/);
+	const changed = await followUp("yield-changed", { reason: TERMINAL_TOOL_RESULT_ABORT_REASON, readFirst: true,
+		rewrite: (reply) => ({ ...reply, content: reply.content.map((b) => ({ ...b, arguments: { path: "other" } })) }) });
+	assert.doesNotMatch(changed, /CC-ONLY/, "a changed yield reply rebuilds");
+	const { copy, lastId } = await followUp("yield-aside", { reason: TERMINAL_TOOL_RESULT_ABORT_REASON, readFirst: true, aside: true });
+	assert.match(copy, /ANOTHER REPLY/, "a side request's copy holds the reply in OMP's history");
+	assert.ok(!copy.includes(lastId), "not the call Claude Code recorded in its place");
+}
+console.log("ok   a message after a yield continues Claude Code's records; a user's abort keeps only answered rounds");
+{
+	// Claude Code keeps only the path of a large tool output in its records. The directory holding it
+	// stays while records point there, after their session file has moved to a new ID.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	const mirrorId = () => queries.at(-1).options.resume ?? queries.at(-1).options.sessionId;
+	const mirror = (id) => readFileSync(sessionPath(id, agentDir), "utf8");
+	const dir = (id) => sessionPath(id, agentDir).replace(/\.jsonl$/, "");
+	const send = async (history, opts) => {
+		messages = [success("ok")];
+		const result = await registered.streamSimple(model, { ...context, messages: [...history] }, opts).result();
+		assert.equal(result.stopReason, "stop", result.errorMessage);
+		await new Promise(setImmediate);
+		return result;
+	};
+	for (const stopped of [false, true]) {
+		const options = { sessionId: `spilled-${stopped}`, cwd: agentDir };
+		const side = { ...options, sessionId: `${options.sessionId}:side:conversation:btw:0`, parentSessionId: options.sessionId };
+		// A completed turn whose tool output Claude Code saved beside the session file.
+		const history = [user("read the big file", 1)];
+		history.push(await send(history, options));
+		const first = mirrorId();
+		const saved = join(dir(first), "tool-results", "out.txt");
+		mkdirSync(dirname(saved), { recursive: true });
+		writeFileSync(saved, "FULL OUTPUT");
+		writeFileSync(sessionPath(first, agentDir), [
+			{ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "read the big file" } },
+			{ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", content: [{ type: "text", text: `Output saved to: ${saved}` }] } },
+		].map((r) => JSON.stringify({ sessionId: first, timestamp: "2026-11-06T10:00:00.000Z", ...r })).join("\n") + "\n");
+		history.push(user("go on", 2));
+		history.push(await send(history, options));
+		assert.equal(mirrorId(), first);
+
+		if (!stopped) {
+			// A /btw copy of the conversation points into its directory, and the rebuild keeps its ID.
+			await send([...history, user("aside?", 3)], side);
+			history[0] = user("read the big file, edited", 1);
+			history.push(user("after the edit", 4));
+			await send(history, options);
+			assert.equal(mirrorId(), first);
+			assert.ok(existsSync(saved), "the /btw copy keeps the saved file through a rebuild under the same ID");
+			continue;
+		}
+		// The next turn is stopped, so the conversation moves to a new ID.
+		const controller = new AbortController();
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) { waiting.resolve(); await closed; };
+		history.push(user("stop me", 3));
+		const interrupted = registered.streamSimple(model, { ...context, messages: [...history] }, { ...options, signal: controller.signal }).result();
+		await waiting.promise;
+		controller.abort("Interrupted by user");
+		assert.equal((await interrupted).stopReason, "aborted");
+		await new Promise(setImmediate);
+		history.push(user("and now?", 4));
+		history.push(await send(history, options));
+		const second = mirrorId();
+		assert.notEqual(second, first);
+		assert.equal(existsSync(sessionPath(first, agentDir)), false, "the replaced session file goes");
+		assert.ok(mirror(second).includes(saved), "the kept records point to the saved output");
+		assert.equal(readFileSync(saved, "utf8"), "FULL OUTPUT", "the saved output is still readable");
+
+		// A /btw copy points there too. A rewritten history rebuilds each from OMP's full results.
+		const aside = [...history, user("aside?", 5)];
+		aside.push(await send(aside, side));
+		const copy = mirrorId();
+		assert.ok(mirror(copy).includes(saved));
+		history[0] = user("read the big file, edited", 1);
+		history.push(user("after the edit", 6));
+		history.push(await send(history, options));
+		assert.ok(!mirror(mirrorId()).includes(saved));
+		assert.ok(existsSync(saved), "the /btw copy still points to it");
+		await send([user("read the big file, edited", 1), ...aside.slice(1), user("still there?", 7)], side);
+		assert.equal(existsSync(dir(first)), false, "gone once no records point there");
+	}
+}
+console.log("ok   a saved large output stays readable after the session moves to a new ID, while records point to it");
+{
+	// Only the bridge's own earlier directories are removed. A path to another one, as in a subagent's
+	// report or a user's message, is just text.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	const mirrorId = () => queries.at(-1).options.resume ?? queries.at(-1).options.sessionId;
+	const dir = (id) => sessionPath(id, cwd).replace(/\.jsonl$/, "");
+	const send = async (history, options) => {
+		messages = [success("ok")];
+		const result = await registered.streamSimple(model, { ...context, messages: [...history] }, options).result();
+		assert.equal(result.stopReason, "stop", result.errorMessage);
+		await new Promise(setImmediate);
+		return result;
+	};
+	const stop = async (history, options) => {
+		const controller = new AbortController();
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) { waiting.resolve(); await closed; };
+		const result = registered.streamSimple(model, { ...context, messages: [...history] }, { ...options, signal: controller.signal }).result();
+		await waiting.promise;
+		controller.abort("Interrupted by user");
+		assert.equal((await result).stopReason, "aborted");
+		await new Promise(setImmediate);
+	};
+	const save = (id) => {
+		const path = join(dir(id), "tool-results", "out.txt");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, "FULL OUTPUT");
+		return path;
+	};
+	// A conversation whose output Claude Code saved beside the session file, stopped and moved to a new ID.
+	const moved = async (options) => {
+		const history = [...answeredHistory("read the big file"), user("go on", 2)];
+		history.push(await send(history, options));
+		const first = mirrorId();
+		const saved = save(first);
+		appendFileSync(sessionPath(first, cwd), JSON.stringify({ type: "assistant", uuid: `saved-${first}`, sessionId: first,
+			timestamp: "2026-11-06T10:00:00.000Z", message: { role: "assistant", content: [{ type: "text", text: `Output saved to: ${saved}` }] } }) + "\n");
+		history.push(user("stop me", 3));
+		await stop(history, options);
+		history.push(user("and now?", 4));
+		history.push(await send(history, options));
+		assert.notEqual(mirrorId(), first);
+		return { history, first, saved };
+	};
+	const compacted = [...answeredHistory("summary of the work so far"), user("continue", 9)];
+
+	// A subagent's saved output, and a directory the bridge never made: the main conversation only mentions them.
+	const child = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-owned-child")),
+		{ kind: "sub", id: "Owner", name: "reviewer", depth: 1, parentId: "Main" });
+	const childSide = await moved({ ...child.options, cwd });
+	const foreign = save("11111111-2222-4333-8444-555555555555");
+	const main = { sessionId: "owned-main", cwd };
+	await send([...answeredHistory(`the report names ${childSide.saved}, and see ${foreign}`), user("go on", 2)], main);
+	await send(compacted, main);
+	assert.ok(existsSync(childSide.saved), "another conversation's saved output survives");
+	assert.ok(existsSync(foreign), "a directory that is only mentioned survives");
+
+	// Stopped again, then compacted: the rebuild moves to a third ID and nothing points to the first.
+	const twice = { sessionId: "owned-twice", cwd };
+	const { history, first } = await moved(twice);
+	history.push(user("stop again", 5));
+	await stop(history, twice);
+	assert.ok(existsSync(dir(first)));
+	await send(compacted, twice);
+	assert.equal(existsSync(dir(first)), false, "the first directory goes with the last records that pointed there");
+
+	// A one-off side request holds its copy while the conversation is compacted.
+	const held = { sessionId: "owned-held", cwd };
+	const source = await moved(held);
+	const release = Promise.withResolvers();
+	const running = Promise.withResolvers();
+	messages = async function* () { running.resolve(); await release.promise; yield success("aside"); };
+	const aside = registered.streamSimple(model, { ...context, messages: [...source.history, user("aside?", 5)] },
+		{ ...held, sessionId: "owned-held:side:one", parentSessionId: held.sessionId }).result();
+	await running.promise;
+	await send(compacted, held);
+	assert.ok(existsSync(source.saved), "the running copy keeps it");
+	release.resolve();
+	assert.equal((await aside).stopReason, "stop");
+	await new Promise(setImmediate);
+	assert.equal(existsSync(dir(source.first)), false, "and it goes when the copy does");
+
+	// A /btw copy lasts until the OMP session is closed or switched.
+	const closing = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-owned-closing")),
+		{ kind: "sub", id: "Closing", name: "reviewer", depth: 1, parentId: "Main" });
+	const own = { ...closing.options, cwd };
+	const kept = await moved(own);
+	await send([...kept.history, user("aside?", 5)],
+		{ ...own, sessionId: `${own.sessionId}:side:conversation:btw:0`, parentSessionId: own.sessionId });
+	await send(compacted, own);
+	assert.ok(existsSync(kept.saved), "the /btw copy keeps it");
+	await closing.runner.emit({ type: "session_shutdown" });
+	assert.equal(existsSync(dir(kept.first)), false, "gone with the copy");
+	await child.runner.emit({ type: "session_shutdown" });
+
+	// Another model's turn makes the session file grow under its ID. Then the subagent is closed and reopened.
+	const manager = SessionManager.create(cwd, join(agentDir, "journal-owned-grown"));
+	const identity = { kind: "sub", id: "Grown", name: "reviewer", depth: 1, parentId: "Main" };
+	const opened = await hostBinding(await bind(), manager, identity);
+	const mine = { ...opened.options, cwd };
+	const grown = await moved(mine);
+	const second = mirrorId();
+	await send([...grown.history, user("aside?", 5)],
+		{ ...mine, sessionId: `${mine.sessionId}:side:conversation:btw:0`, parentSessionId: mine.sessionId });
+	grown.history.push(user("to another model", 6), { ...grown.history.at(-1), content: [{ type: "text", text: "ANOTHER MODEL" }] }, user("back", 8));
+	grown.history.push(await send(grown.history, mine));
+	assert.equal(mirrorId(), second, "the session file grew in place");
+	await opened.runner.emit({ type: "session_shutdown" });
+	assert.ok(existsSync(grown.saved), "the parked conversation still lists it when its side copy goes");
+	const reopened = await hostBinding(await bind(), manager, identity);
+	await send([...grown.history, user("revived", 9)], { ...reopened.options, cwd });
+	assert.equal(mirrorId(), second);
+	assert.ok(existsSync(grown.saved));
+	await reopened.runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   only the bridge's own earlier directories are removed, once no conversation may point there");
 
 auth.close();

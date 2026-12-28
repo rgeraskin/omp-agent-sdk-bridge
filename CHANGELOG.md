@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - A side request such as `/btw`, asked while a turn is running, no longer reports a tool call that has only just started as interrupted.
+- Continue a subagent's Claude session when you message it after its first `yield`, instead of rebuilding it from OMP's history and writing most of it to the prompt cache again. A first turn stopped by Esc or a failure after answered tool calls now keeps Claude Code's records too.
+- Keep the large tool outputs Claude Code saved beside a session file when the conversation moves to a new session ID, as after Esc. They were deleted with the old file while the copied records still pointed to them, so Claude could not open them again.
 
 ## [0.11.12] - 2026-12-28
 

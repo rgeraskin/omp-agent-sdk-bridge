@@ -5904,6 +5904,96 @@ console.log("ok   a saved large output stays readable after the session moves to
 }
 console.log("ok   only the bridge's own earlier directories are removed, once no conversation may point there");
 
+{
+	// Side requests around a subagent's yield. The started yield can sit among the records of the round
+	// before it: a copy leaves it out, the continued session keeps it. The copies and the continued session
+	// all point to the output saved beside the first file, so ending a copy must not take that away.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const { TERMINAL_TOOL_RESULT_ABORT_REASON } = await import("@oh-my-pi/pi-agent-core/agent-loop");
+	const options = { sessionId: "yield-aside-moved", cwd: agentDir };
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	const mirror = (id) => readFileSync(sessionPath(id, agentDir), "utf8");
+	const send = (history, extra) => registered.streamSimple(model, { ...context, messages: [...history] }, { ...options, ...extra }).result();
+	/** Start a one-off side request, hold it open, and return its copy. */
+	const aside = async (name, history) => {
+		const [running, release] = [Promise.withResolvers(), Promise.withResolvers()];
+		messages = async function* () { running.resolve(queries.at(-1).options.resume); await release.promise; yield success("aside"); };
+		const result = send([...history, user("aside?", 9)], { sessionId: `${options.sessionId}:side:${name}`, parentSessionId: options.sessionId });
+		const id = await running.promise;
+		assert.ok(id, `${name}: the side request resumes a copy`);
+		return { id, text: mirror(id), end: async () => {
+			release.resolve();
+			assert.equal((await result).stopReason, "stop");
+			await new Promise(setImmediate);
+			assert.equal(existsSync(sessionPath(id, agentDir)), false, `${name}: the copy is dropped`);
+		} };
+	};
+
+	const answered = Promise.withResolvers();
+	messages = async function* (closed) {
+		yield* responseFrames("aside-read", [callBlock("toolu_aside_read")], "tool_use");
+		await answered.promise;
+		yield* responseFrames("aside-yield", [callBlock("toolu_aside_yield")], "tool_use");
+		await closed;
+	};
+	const controller = new AbortController();
+	const history = [user("do the task", 1)];
+	history.push(await send(history, { signal: controller.signal }));
+	const first = queries.at(-1).options.sessionId;
+	const directory = sessionPath(first, agentDir).replace(/\.jsonl$/, "");
+	const saved = join(directory, "tool-results", "out.txt");
+	mkdirSync(dirname(saved), { recursive: true });
+	writeFileSync(saved, "FULL OUTPUT");
+	// Windows paths have backslashes, which JSON escapes.
+	const savedInJson = JSON.stringify(saved).slice(1, -1);
+	const record = (uuid, parentUuid, rest) => ({ sessionId: first, uuid, parentUuid, timestamp: "2026-11-06T10:00:00.000Z", ...rest });
+	const called = (id) => ({ type: "assistant", message: { role: "assistant", content: [callBlock(id)] } });
+	const result = (id, content) => ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] } });
+	const write = (...records) => appendFileSync(sessionPath(first, agentDir), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+	write(record("y1", null, { type: "user", message: { role: "user", content: "do the task" } }),
+		record("y2", "y1", called("toolu_aside_read")));
+	history.push(toolResult("toolu_aside_read", "FULL OUTPUT"));
+	const pending = send(history, { signal: controller.signal });
+	answered.resolve();
+	history.push(await pending);
+	assert.equal(history.at(-1).stopReason, "toolUse", history.at(-1).errorMessage);
+	write(record("y3", "y2", result("toolu_aside_read", `Output saved to: ${saved}`)),
+		{ type: "call-started", sessionId: first, toolUseId: "toolu_aside_yield" },
+		record("y4", "y3", { type: "attachment", attachment: { type: "date", content: "CC-ONLY AFTER READ" } }));
+
+	const during = await aside("during", history);
+	assert.match(during.text, /CC-ONLY AFTER READ/, "a side request while the yield runs copies the finished round");
+	assert.ok(during.text.includes(savedInJson));
+	assert.doesNotMatch(during.text, /toolu_aside_yield/, "not the yield that has only started");
+
+	write(record("y5", "y4", called("toolu_aside_yield")), record("y6", "y5", result("toolu_aside_yield", "Operation aborted")));
+	controller.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
+	await new Promise(setImmediate);
+	history.push(toolResult("toolu_aside_yield", "SUBMITTED"));
+	const after = await aside("after", history);
+	assert.match(after.text, /CC-ONLY AFTER READ[\s\S]*"uuid":"y5"[\s\S]*SUBMITTED/, "one after it copies Claude Code's record of the yield, answered by OMP");
+	assert.doesNotMatch(after.text, /call-started|Operation aborted/);
+
+	// The conversation goes on under a new ID while both copies are still in use.
+	messages = [success("next answer")];
+	history.push(user("and now?", 4));
+	history.push(await send(history));
+	await new Promise(setImmediate);
+	const second = queries.at(-1).options.resume;
+	assert.notEqual(second, first);
+	assert.match(mirror(second), /call-started[\s\S]*CC-ONLY AFTER READ[\s\S]*"uuid":"y5"/, "the continued session keeps all of Claude Code's records");
+	assert.ok(mirror(second).includes(savedInJson));
+	assert.equal(existsSync(sessionPath(first, agentDir)), false, "the first session file is gone");
+	await during.end();
+	await after.end();
+	assert.equal(readFileSync(saved, "utf8"), "FULL OUTPUT", "ending the copies leaves the output the continued session points to");
+	messages = [success("compacted answer")];
+	await send([...answeredHistory("summary"), user("continue", 9)]);
+	await new Promise(setImmediate);
+	assert.equal(existsSync(directory), false, "it goes once no records point there");
+}
+console.log("ok   a side request around a yield copies no started call, and ending it keeps the saved outputs of the moved session");
+
 // Claude Code retries a refused request on another model: the user is warned, once per turn.
 {
 	const shown = [];
